@@ -67,6 +67,19 @@ VOID BC250_GPU::Wreg(ULONG Dw, ULONG Value)
     WRITE_REGISTER_ULONG((PULONG)(m_Mmio + (SIZE_T)Dw * 4), Value);
 }
 
+BOOLEAN BC250_GPU::DisableInterruptRing(PVOID context)
+{
+    auto* gpu = static_cast<BC250_GPU*>(context);
+    gpu->m_IhReady = FALSE;
+    ULONG control = gpu->Rreg(BC250_IH_RB_CNTL);
+    if (control != MAXULONG)
+    {
+        control &= ~(BC250_IH_RB_CNTL__RB_ENABLE_MASK | BC250_IH_RB_CNTL__ENABLE_INTR_MASK);
+        gpu->Wreg(BC250_IH_RB_CNTL, control);
+    }
+    return TRUE;
+}
+
 BOOLEAN BC250_GPU::Isr()
 {
     if (!m_IhReady || !m_Scratch) return FALSE;
@@ -247,8 +260,7 @@ void BC250_GPU::Stop()
     KmdControlVsync(FALSE); // wait for timer callbacks before releasing dxgkrnl resources
 #endif
     ExAcquireFastMutex(&m_Lock);
-    m_KmdMode = FALSE;
-    if (m_SdmaReady) SdmaHalt();
+    KmdHalt(); // stop both engines and their completion interrupts
     if (m_IhReady) IhDisable();
     if (m_TestPage)
     {
@@ -263,7 +275,6 @@ void BC250_GPU::Stop()
     if (m_Fw) { ExFreePoolWithTag(m_Fw, BC250_TAG); m_Fw = NULL; m_FwSize = 0; }
     if (m_CpReady)
     {
-        Rmw(BC250_CP_ME_CNTL, 0, BC250_CP_ME_CNTL__ME_HALT_MASK | BC250_CP_ME_CNTL__PFP_HALT_MASK | BC250_CP_ME_CNTL__CE_HALT_MASK);
         Rmw(BC250_RLC_CNTL, BC250_RLC_CNTL__RLC_ENABLE_F32_MASK, 0);
     }
     m_CpReady = FALSE;
@@ -548,10 +559,14 @@ NTSTATUS BC250_GPU::GartMapTestPage()
 VOID BC250_GPU::IhDisable()
 {
     PAGED_CODE();
-    ULONG t = Rreg(BC250_IH_RB_CNTL);
-    t &= ~(BC250_IH_RB_CNTL__RB_ENABLE_MASK | BC250_IH_RB_CNTL__ENABLE_INTR_MASK);
-    Wreg(BC250_IH_RB_CNTL, t);
-    m_IhReady = FALSE;
+    // The fast mutex cannot drain an ISR. Serialize the last ring access
+    // with our single interrupt vector before reusing or unmapping scratch.
+    BOOLEAN disabled = FALSE;
+    if (m_IhReady && m_Dxgk.DxgkCbSynchronizeExecution &&
+        NT_SUCCESS(m_Dxgk.DxgkCbSynchronizeExecution(m_Dxgk.DeviceHandle, DisableInterruptRing, this, 0, &disabled)) &&
+        disabled) return;
+    // The first initialization may run before the interrupt is connected.
+    DisableInterruptRing(this);
 }
 
 NTSTATUS BC250_GPU::IhInit()

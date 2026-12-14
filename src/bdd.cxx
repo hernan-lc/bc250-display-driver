@@ -104,6 +104,12 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     Bc250Trace(m_pPhysicalDevice, L"Bc250StartStep", 4);
     Bc250Trace(m_pPhysicalDevice, L"Bc250AcquirePost", (ULONG)Status);
     Bc250Trace(m_pPhysicalDevice, L"Bc250PostWidth", m_CurrentModes[0].DispInfo.Width);
+#ifdef BC250_KMD
+    // The fallback writes the common Bc250* values again on rebind.
+    Bc250Trace(m_pPhysicalDevice, L"KmdAcquirePost", (ULONG)Status);
+    Bc250Trace(m_pPhysicalDevice, L"KmdPostWidth", m_CurrentModes[0].DispInfo.Width);
+    Bc250Trace(m_pPhysicalDevice, L"KmdPostHeight", m_CurrentModes[0].DispInfo.Height);
+#endif
     if (!NT_SUCCESS(Status) || m_CurrentModes[0].DispInfo.Width == 0)
     {
         // The most likely cause of failure is that the driver is simply not running on a POST device, or we are running
@@ -138,10 +144,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
 {
     PAGED_CODE();
 
+#ifdef BC250_KMD
+    Bc250Trace(m_pPhysicalDevice, L"KmdStopPath", 1);
+#endif
     m_Gpu.Stop();
     CleanUp();
-
-    m_Flags.DriverStarted = FALSE;
 
     return STATUS_SUCCESS;
 }
@@ -149,6 +156,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
 VOID BASIC_DISPLAY_DRIVER::CleanUp()
 {
     PAGED_CODE();
+    m_Flags.DriverStarted = FALSE;
 
     for (UINT Source = 0; Source < MAX_VIEWS; ++Source)
     {
@@ -568,10 +576,21 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDeviceAndReleasePostDisplayOwnership(_In_  D3
 
     // The driver has to black out the display and ensure it is visible when releasing ownership
     BlackOutScreen(SourceId);
+    m_CurrentModes[SourceId].Flags.SourceNotVisible = FALSE;
 
     *pDisplayInfo = m_CurrentModes[SourceId].DispInfo;
-
-    return StopDevice();
+    // QueryChildRelations publishes one connector. The original firmware
+    // descriptor can still have an uninitialized TargetId before a mode set.
+    pDisplayInfo->TargetId = 0;
+    pDisplayInfo->AcpiId = 0;
+#ifdef BC250_KMD
+    Bc250Trace(m_pPhysicalDevice, L"KmdStopPath", 2);
+    Bc250Trace(m_pPhysicalDevice, L"KmdReleaseWidth", pDisplayInfo->Width);
+    Bc250Trace(m_pPhysicalDevice, L"KmdReleaseHeight", pDisplayInfo->Height);
+#endif
+    // The engines were stopped above. Only release the CPU mappings here.
+    CleanUp();
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS BASIC_DISPLAY_DRIVER::QueryVidPnHWCapability(_Inout_ DXGKARG_QUERYVIDPNHWCAPABILITY* pVidPnHWCaps)
@@ -720,7 +739,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RegisterHWInfo()
     // TODO: Replace these strings with proper information
     PCSTR StrHWInfoChipType = "AMD Cyan Skillfish (gfx1013)";
     PCSTR StrHWInfoDacType = "Integrated (UEFI GOP framebuffer)";
+#ifdef BC250_KMD
+    PCSTR StrHWInfoAdapterString = "AMD BC-250 (experimental WDDM render driver)";
+#else
     PCSTR StrHWInfoAdapterString = "AMD BC-250 Display-Only Adapter";
+#endif
     PCSTR StrHWInfoBiosString = "UEFI GOP";
 
     HANDLE DevInstRegKeyHandle;
@@ -732,26 +755,15 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RegisterHWInfo()
     }
 
     Status = WriteHWInfoStr(DevInstRegKeyHandle, L"HardwareInformation.ChipType", StrHWInfoChipType);
+    if (NT_SUCCESS(Status))
+        Status = WriteHWInfoStr(DevInstRegKeyHandle, L"HardwareInformation.DacType", StrHWInfoDacType);
+    if (NT_SUCCESS(Status))
+        Status = WriteHWInfoStr(DevInstRegKeyHandle, L"HardwareInformation.AdapterString", StrHWInfoAdapterString);
+    if (NT_SUCCESS(Status))
+        Status = WriteHWInfoStr(DevInstRegKeyHandle, L"HardwareInformation.BiosString", StrHWInfoBiosString);
     if (!NT_SUCCESS(Status))
     {
-        return Status;
-    }
-
-    Status = WriteHWInfoStr(DevInstRegKeyHandle, L"HardwareInformation.DacType", StrHWInfoDacType);
-    if (!NT_SUCCESS(Status))
-    {
-        return Status;
-    }
-
-    Status = WriteHWInfoStr(DevInstRegKeyHandle, L"HardwareInformation.AdapterString", StrHWInfoAdapterString);
-    if (!NT_SUCCESS(Status))
-    {
-        return Status;
-    }
-
-    Status = WriteHWInfoStr(DevInstRegKeyHandle, L"HardwareInformation.BiosString", StrHWInfoBiosString);
-    if (!NT_SUCCESS(Status))
-    {
+        ZwClose(DevInstRegKeyHandle);
         return Status;
     }
 
@@ -765,6 +777,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::RegisterHWInfo()
                            REG_DWORD,
                            &MemorySize,
                            sizeof(MemorySize));
+    ZwClose(DevInstRegKeyHandle);
     if (!NT_SUCCESS(Status))
     {
         BDD_LOG_ERROR1("ZwSetValueKey for MemorySize failed with Status: 0x%I64x", Status);

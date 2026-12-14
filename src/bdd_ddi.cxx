@@ -130,6 +130,12 @@ BddDdiRemoveDevice(
 
     if (pBDD)
     {
+#ifdef BC250_KMD
+        Bc250Trace(pBDD->Pdo(), L"KmdActiveAtRemove", pBDD->IsDriverActive());
+        // Even an unexpected removal must drain the timer before freeing
+        // its callback context. Do not touch a potentially absent device.
+        if (pBDD->IsDriverActive()) pBDD->Gpu()->KmdControlVsync(FALSE);
+#endif
         delete pBDD;
         pBDD = NULL;
     }

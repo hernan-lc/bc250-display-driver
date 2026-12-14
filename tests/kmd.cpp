@@ -132,9 +132,16 @@ int main()
     q.pOutputData = &caps;
     q.OutputDataSize = 544; // observed on Windows 11 build 26100
     CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && caps.SchedulingCaps.MultiEngineAware);
-    CHECK(caps.GpuEngineTopology.NbAsymetricProcessingNodes == 2 && caps.WDDMVersion == DXGKDDI_WDDMv1);
+    CHECK(caps.GpuEngineTopology.NbAsymetricProcessingNodes == 2 && caps.WDDMVersion == 0);
+    CHECK(caps.PresentationCaps.AlignmentShift == 2 && caps.PresentationCaps.NoOverlapScreenBlt);
+    CHECK(!caps.PresentationCaps.SupportKernelModeCommandBuffer && !caps.SupportNonVGA);
     CHECK(((UCHAR*)&caps)[544] == 0xCC);
     CHECK(adapter.KmdQueryMask[0] == 2 && adapter.KmdQueryMask[1] == 0x8000);
+    DXGK_WDDMDEVICECAPS deviceCaps = { DXGKDDI_WDDMv1_2 };
+    q.Type = DXGKQAITYPE_WDDMDEVICECAPS;
+    q.pOutputData = &deviceCaps;
+    q.OutputDataSize = sizeof(deviceCaps);
+    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && deviceCaps.WDDMVersion == caps.WDDMVersion);
     int line = TestSegments<DXGK_QUERYSEGMENTOUT, DXGK_SEGMENTDESCRIPTOR>(adapter, DXGKQAITYPE_QUERYSEGMENT);
     if (line) return line;
     line = TestSegments<DXGK_QUERYSEGMENTOUT3, DXGK_SEGMENTDESCRIPTOR3>(adapter, DXGKQAITYPE_QUERYSEGMENT3);

@@ -62,6 +62,9 @@ NTSTATUS KmdStartDevice(_In_ VOID* pCtx, _In_ DXGK_START_INFO* pStartInfo, _In_ 
     Bc250Trace(adapter->Pdo(), L"KmdQueryFailStatus", STATUS_SUCCESS);
     Bc250Trace(adapter->Pdo(), L"KmdQueryFailType", 0);
     Bc250Trace(adapter->Pdo(), L"KmdQueryFailSize", 0);
+    Bc250Trace(adapter->Pdo(), L"KmdStopPath", 0);
+    Bc250Trace(adapter->Pdo(), L"KmdVidPnStatus", (ULONG)STATUS_PENDING);
+    Bc250Trace(adapter->Pdo(), L"KmdVidPnPaths", 0);
     NTSTATUS St = BddDdiStartDevice(pCtx, pStartInfo, pDxgk, pViews, pChildren);
     if (!NT_SUCCESS(St)) return St;
     Bc250Trace(Adapter(pCtx)->Pdo(), L"KmdStartStep", 1);
@@ -112,6 +115,11 @@ static NTSTATUS QuerySegments(BC250_GPU* gpu, const DXGKARG_QUERYADAPTERINFO* p)
     return STATUS_SUCCESS;
 }
 
+// Use the reserved zero value for legacy rendering with a WIN7+ interface.
+// DXGKDDI_WDDMv1 is the compatibility value for a pre-WIN7 DDI. Keep both
+// queries consistent without claiming the full WDDM 1.2 feature set.
+static constexpr DXGK_WDDMVERSION KmdVersion = static_cast<DXGK_WDDMVERSION>(0);
+
 static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO* p)
 {
     PAGED_CODE();
@@ -132,7 +140,7 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
     }
     case DXGKQAITYPE_WDDMDEVICECAPS:
         if (p->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS)) return STATUS_BUFFER_TOO_SMALL;
-        static_cast<DXGK_WDDMDEVICECAPS*>(p->pOutputData)->WDDMVersion = DXGKDDI_WDDMv1;
+        static_cast<DXGK_WDDMDEVICECAPS*>(p->pOutputData)->WDDMVersion = KmdVersion;
         return STATUS_SUCCESS;
 
     case DXGKQAITYPE_DRIVERCAPS:
@@ -145,6 +153,8 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
         c->HighestAcceptableAddress.QuadPart = 0x0000FFFFFFFFFFFFll;   // 48-bit GART PTEs
         c->MaxAllocationListSlotId = KMD_ALLOCLIST_SIZE;
         c->ApertureSegmentCommitLimit = (SIZE_T)Gpu->ApertureSize();
+        c->PresentationCaps.AlignmentShift = 2; // four-byte pitch
+        c->PresentationCaps.NoOverlapScreenBlt = 1; // SDMA copies are forward-only
         c->PresentationCaps.SupportKernelModeCommandBuffer = FALSE;
         // Without this flag dxgkrnl passes a device in place of our KMD_CONTEXT.
         c->SchedulingCaps.MultiEngineAware = 1;
@@ -153,7 +163,7 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
         c->GpuEngineTopology.NbAsymetricProcessingNodes = Gpu->KmdCpReady() ? 2 : 1;   // 0 = SDMA, 1 = CP graphics
         // WIN8 callback table for POST ownership, legacy render caps. A full
         // WDDM 1.2 declaration also requires DirectFlip, GDI and per-engine TDR.
-        c->WDDMVersion = DXGKDDI_WDDMv1;
+        c->WDDMVersion = KmdVersion;
         Bc250Trace(Adapter(hAdapter)->Pdo(), L"KmdCapsReported", c->WDDMVersion);
         return STATUS_SUCCESS;
     }

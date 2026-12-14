@@ -144,6 +144,7 @@ private:
     // --- M2 ---
     NTSTATUS IhInit();
     VOID     IhDisable();
+    static BOOLEAN DisableInterruptRing(PVOID context);
 
     // --- M3 ---
     NTSTATUS GartInit();
