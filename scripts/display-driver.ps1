@@ -64,6 +64,43 @@ function Get-Bc250InfHash([string]$Path) {
     try { (Get-FileHash -InputStream $stream).Hash } finally { $stream.Dispose() }
 }
 
+# NewDev can return success while dxgkrnl is still starting the adapter. On
+# build 26100 the devnode briefly reported Started, followed by problem 43.
+# Require consecutive samples of both the exact binding and its desktop mode.
+function Wait-Bc250DisplayMode([string]$InstanceId, [string]$Service, [string]$InfHash) {
+    $stable = 0
+    $lastMode = ''
+    for ($sample = 0; $sample -lt 20; $sample++) {
+        Start-Sleep -Seconds 1
+        $current = Get-Bc250Adapter
+        if ($current.InstanceId -ne $InstanceId -or $current.Service -ne $Service -or
+            $current.Inf -notmatch '^oem\d+\.inf$' -or
+            (Get-Bc250InfHash "$env:SystemRoot\INF\$($current.Inf)") -ne $InfHash) {
+            throw "Expected $Service on $InstanceId, found $($current.Service) / $($current.Inf)."
+        }
+        $stableNow = $false
+        if ($current.Started -and $current.Problem -eq 0) {
+            $video = Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 |
+                Where-Object PNPDeviceID -EQ $InstanceId
+            if ($null -ne $video -and $video.ConfigManagerErrorCode -eq 0 -and
+                $video.CurrentHorizontalResolution -gt 0 -and $video.CurrentVerticalResolution -gt 0) {
+                $mode = "$($video.CurrentHorizontalResolution)x$($video.CurrentVerticalResolution)"
+                $stableNow = $true
+                if ($mode -ne $lastMode) { $stable = 0 }
+                $lastMode = $mode
+            }
+        }
+        if ($stableNow) {
+            $stable++
+            if ($stable -ge 5) { return $lastMode }
+        } else {
+            $stable = 0
+        }
+        if ($Service -eq 'BC250Kmd' -and $current.Problem -in 32, 43) { break }
+    }
+    throw "$Service / $($current.Inf) has no confirmed stable display mode (PnP problem $($current.Problem))."
+}
+
 function Get-Bc250Fallback {
     # Follow the installed service to its exact package, never the latest build
     # in the working tree or an arbitrary BC250Display.inf in the driver store.

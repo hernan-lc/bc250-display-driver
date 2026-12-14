@@ -30,6 +30,7 @@ foreach ($file in 'BC250Kmd.inf', 'BC250Kmd.sys', 'BC250Kmd.cat', 'bc250umd.dll'
     }
 }
 $inf = (Resolve-Path -LiteralPath $inf).Path
+Write-Warning 'BC250Kmd 5.7.9.391 froze the desktop on Windows build 26100. Even with automatic rollback, display recovery required a power cycle.'
 if (-not (Test-Path $Firmware)) { throw "$Firmware not found. Run scripts\get-firmware.ps1 first." }
 if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions -notmatch 'TESTSIGNING') {
     throw 'TESTSIGNING is off. Run scripts\install.ps1 -EnableTestSigning first.'
@@ -62,8 +63,8 @@ reg.exe save HKLM\SYSTEM "$hive.bc250-$stamp.bak" /y | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "reg save HKLM\SYSTEM failed ($LASTEXITCODE)" }
 Write-Host "SYSTEM hive backed up to $hive.bc250-$stamp.bak"
 try {
-    Checkpoint-Computer -Description "Before BC250Kmd ($stamp)" -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop | Out-Null
-    Write-Host 'Restore point created.'
+    Checkpoint-Computer -Description "Before BC250Kmd ($stamp)" -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop -WarningVariable restoreWarnings | Out-Null
+    if (-not $restoreWarnings) { Write-Host 'Restore point created.' }
 }
 catch { Write-Warning "Could not create restore point: $_" }
 
@@ -80,6 +81,12 @@ if ($hasCertificate) {
         certutil.exe -addstore -f $store $cer | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Failed to import $cer into $store." }
     }
+    foreach ($file in 'BC250Kmd.sys', 'BC250Kmd.cat') {
+        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $PackageDir $file)
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+            throw "Windows did not verify $file after certificate import. The display driver was not switched."
+        }
+    }
 }
 
 # 3. Add the package to the driver store (BC250Display stays there as the fallback)
@@ -92,10 +99,13 @@ New-Item -ItemType Directory -Path $guardDir -Force | Out-Null
 foreach ($file in 'display-driver.ps1', 'restore-display.ps1', 'guard-display.ps1') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $guardDir -Force
 }
+$trialId = [guid]::NewGuid().ToString()
+$kmdHash = Get-Bc250InfHash $inf
 [pscustomobject]@{
+    TrialId = $trialId
     InstanceId = $adapter.InstanceId
     FallbackInf = $fallback.Inf
-    KmdHash = Get-Bc250InfHash $inf
+    KmdHash = $kmdHash
     Armed = Get-Date
 } | Export-Clixml -LiteralPath "$guardDir\guard.xml"
 $guard = Join-Path $guardDir 'guard-display.ps1'
@@ -108,20 +118,34 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName 'BC250-DisplayGuard' -Force -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings -Description 'Auto-revert BC250Kmd if display fails after install' | Out-Null
 Start-ScheduledTask -TaskName 'BC250-DisplayGuard'
+$ready = $false
+for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    Start-Sleep -Milliseconds 500
+    if ((Get-Content -LiteralPath "$guardDir\ready.txt" -ErrorAction SilentlyContinue) -eq $trialId) {
+        $ready = (Get-ScheduledTask -TaskName 'BC250-DisplayGuard').State -eq 'Running'
+        if ($ready) { break }
+    }
+}
+if (-not $ready) {
+    throw 'The SYSTEM guard did not confirm startup. The display driver was not switched.'
+}
 Write-Host "Live and first-boot checks armed in $guardDir."
 
 # 5. Bind the GPU to BC250Kmd explicitly. BC250Display ranks better (FeatureScore F8 vs FA), so a
 #    plain "pnputil /install" keeps it; UpdateDriverForPlugAndPlayDevices(INSTALLFLAG_FORCE) installs
 #    from this INF only, without deleting the fallback package.
 #    The INF sets StartType=3. Never enable a stale KMD image before installing its replacement.
-$reboot = [BC250.DeviceSetup]::Bind($adapter.HardwareId, $inf)
-if ($reboot) {
-    Write-Warning 'Windows requested a restart to finish the switch. No restart was initiated.'
-} else {
-    $bound = Get-Bc250Adapter
-    if ($bound.InstanceId -ne $adapter.InstanceId -or $bound.Service -ne 'BC250Kmd' -or -not $bound.Started -or
-        $bound.Inf -notmatch '^oem\d+\.inf$' -or (Get-Bc250InfHash "$env:SystemRoot\INF\$($bound.Inf)") -ne (Get-Bc250InfHash $inf)) {
-        throw "BC250Kmd did not start (PnP problem $($bound.Problem)). The display guard remains armed."
+try {
+    $reboot = [BC250.DeviceSetup]::Bind($adapter.HardwareId, $inf)
+    if ($reboot) {
+        Write-Warning 'Windows requested a restart. The experimental driver is unverified. No restart was initiated.'
+        return
     }
-    Write-Host 'BC250Kmd started. Verify the display before testing GPU commands.'
+    $mode = Wait-Bc250DisplayMode $adapter.InstanceId 'BC250Kmd' $kmdHash
+    Write-Host "Windows reports BC250Kmd at $mode. Check the physical screen before testing GPU commands."
+} catch {
+    # Only the guard performs recovery. Wake it early after a post-start
+    # failure instead of racing a second bind against the scheduled task.
+    Set-Content -LiteralPath "$guardDir\failed.txt" -Value $trialId -Encoding ASCII
+    throw
 }

@@ -30,6 +30,16 @@ The previous `oem32.inf` package was intact. Rebinding it restored the display a
 1920×1080, 32 bpp, with PnP problem 0 and developer mode off, without a reboot.
 OEM numbers vary across installations. The recovery tool discovers them.
 
+### Failed live trial on Windows build 26100
+
+BC250Kmd `5.7.9.391` initially reported `Started`. Windows then recorded
+Kernel-PnP event 411 with status `0xC00000E5` and reported Code 43 without
+an active resolution. The desktop froze. The guard selected BC250Display
+again, but its live devnode still reported Code 43. Only after the user
+powered the machine off and on did Windows confirm 1920×1080 and code 0.
+The failed package and its trial certificate were subsequently removed.
+Keep BC250Display active on this board.
+
 ## If the display stays black
 
 Try Safe Mode and the staged recovery above. If you cannot reach Windows, the
@@ -48,8 +58,12 @@ installer requires a running BC250Display fallback. A real installation backs up
 SYSTEM, attempts a restore point, imports the supplied test certificate, stages
 the KMD and starts a guard before switching drivers. Only use a package you trust.
 
-The guard checks the same adapter and attempted package after about 90 seconds
-and again on the first boot. It checks PnP status, the active resolution and
+The installer waits for the SYSTEM task to acknowledge the trial before
+switching drivers. After a live switch, it requires five consecutive samples
+with the expected driver, no device error and a stable resolution. A failed
+check signals the guard to check early. Otherwise the guard checks the same
+adapter and attempted package after about 90 seconds and again on the first
+boot. It checks PnP status, the active resolution and
 recent matching DxgKrnl failures. When a failure is detected it attempts to
 rebind the verified display-only package. Check
 `%SystemRoot%\System32\BC250Guard\guard.log` for rollback attempts. The guard
@@ -67,6 +81,8 @@ a failed boot or a black image with a valid mode.
 | `NOVGA` in `SystemStartOptions` | SYSTEM hive | Recorded on the working GOP desktop too. Check the live adapter binding separately. |
 | `KmdQueryFailType=47` and `0xC00000BB` | display class key | older KMD rejected a four-byte 64-bit capabilities query |
 | `KmdVidPnPaths` and `KmdVidPnStatus` | display class key | path count and result of the latest recorded KMD mode commit |
+| `KmdStopPath` | display class key | 0 for no recorded stop, 1 for ordinary stop, 2 for POST ownership release |
+| `KmdPostWidth` and `KmdReleaseWidth` | display class key | KMD framebuffer widths at acquisition and handoff. Interpret the release value only for stop path 2. |
 
 ## Caveat
 

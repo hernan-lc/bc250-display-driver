@@ -11,7 +11,8 @@ if ($blocks.Count -ne 1 -or -not $blocks[0].Extent.Text.Contains($restore)) {
 }
 $guard = [scriptblock]::Create($blocks[0].Extent.Text.Replace($restore, 'Restore-MockDisplay'))
 
-function Start-Sleep {}
+function Start-Sleep { $result.Seconds++ }
+function Get-Content { $signal }
 function Add-Content {}
 function Restore-MockDisplay { $result.Restored = $true }
 function Unregister-ScheduledTask { $result.Disarmed = $true }
@@ -21,7 +22,7 @@ function Get-Bc250InfHash { $hash }
 function Get-CimInstance([string]$class) {
     if ($class -eq 'Win32_OperatingSystem') { return @{ LastBootUpTime = $boot } }
     if ($mode) {
-        [pscustomobject]@{ PNPDeviceID = 'GPU'; CurrentHorizontalResolution = 1920; CurrentVerticalResolution = 1080 }
+        [pscustomobject]@{ PNPDeviceID = 'GPU'; ConfigManagerErrorCode = 0; CurrentHorizontalResolution = 1920; CurrentVerticalResolution = 1080 }
     }
 }
 function Get-WinEvent {
@@ -33,7 +34,7 @@ function Get-WinEvent {
 }
 
 # Fail closed if a new call or redirection bypasses these mocks.
-$mocks = 'Start-Sleep', 'Add-Content', 'Restore-MockDisplay', 'Unregister-ScheduledTask',
+$mocks = 'Start-Sleep', 'Get-Content', 'Add-Content', 'Restore-MockDisplay', 'Unregister-ScheduledTask',
          'Get-Bc250Adapter', 'Get-Bc250Fallback', 'Get-Bc250InfHash', 'Get-CimInstance', 'Get-WinEvent'
 $unsafe = $guard.Ast.Find({
     param($node)
@@ -50,7 +51,7 @@ foreach ($command in $commands) {
     }
 }
 
-$state = @{ InstanceId = 'GPU'; FallbackInf = 'oem32.inf'; Armed = Get-Date; KmdHash = 'match' }
+$state = @{ InstanceId = 'GPU'; FallbackInf = 'oem32.inf'; Armed = Get-Date; KmdHash = 'match'; TrialId = 'trial' }
 $cases = @(
     # Scenario, boot day relative to installation, problem, active mode, event, INF hash, restore, disarm
     @('live OK',          -1,  0, $true,  '', 'match', $false, $false),
@@ -61,15 +62,21 @@ $cases = @(
     @('missing mode',      1,  0, $false, '', 'match', $true,  $true),
     @('disabled service',  1, 32, $false, '', 'match', $true,  $true),
     @('BC-250 event',      1,  0, $true, 'VEN_1002&amp;DEV_13FE', 'match', $true,  $true),
-    @('unrelated event',   1,  0, $true, 'VEN_1002&amp;DEV_15D8', 'match', $false, $true)
+    @('unrelated event',   1,  0, $true, 'VEN_1002&amp;DEV_15D8', 'match', $false, $true),
+    @('post-start error', -1, 43, $false, '', 'match', $true,  $true, 'trial'),
+    @('unstable mode',    -1,  0, $true,  '', 'match', $true,  $true, 'trial'),
+    @('old signal',       -1,  0, $true,  '', 'match', $false, $false, 'old'),
+    @('signal at boot',    1,  0, $true,  '', 'match', $false, $true, 'trial'),
+    @('different driver', -1, 43, $false, '', 'other', $false, $false, 'trial')
 )
 foreach ($case in $cases) {
-    $scenario, $days, $problem, $mode, $eventXml, $hash, $wantRestore, $wantDisarm = $case
+    $scenario, $days, $problem, $mode, $eventXml, $hash, $wantRestore, $wantDisarm, $signal = $case
     $boot = $state.Armed.AddDays($days)
     $adapter = @{ InstanceId = 'GPU'; Service = 'BC250Kmd'; Inf = 'oem33.inf'; Problem = $problem; Started = ($problem -eq 0) }
-    $result = @{ Restored = $false; Disarmed = $false }
+    $result = @{ Restored = $false; Disarmed = $false; Seconds = 0 }
     & $guard
-    if ($result.Restored -ne $wantRestore -or $result.Disarmed -ne $wantDisarm) {
+    $seconds = if ($days -lt 0 -and $signal -eq 'trial') { 1 } else { 90 }
+    if ($result.Restored -ne $wantRestore -or $result.Disarmed -ne $wantDisarm -or $result.Seconds -ne $seconds) {
         throw "Guard failed for '$scenario': restored=$($result.Restored), disarmed=$($result.Disarmed)."
     }
 }

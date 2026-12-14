@@ -16,7 +16,7 @@ experimental `BC250Kmd` driver), so a fresh install of `BC250Display` behaves li
 | M4b | RLC + CP graphics ring, PM4 | ✅ | ✅ SET_UCONFIG_REG + WRITE_DATA (11 µs) | `bc250ctl fulltest` |
 | M4d | MEC compute queue (HQD), MEC firmware via PSP | ✅ | ✅ WRITE_DATA + RELEASE_MEM (26 µs) | `bc250ctl fulltest` |
 | M5a | Indirect buffers + fences; GPU fill into the scanout | ✅ | ✅ rectangle drawn on screen | `bc250ctl submit-test`, `fill-rect` |
-| M5b | `BC250Kmd.sys`: full WDDM driver (WDDM 1.1 caps) | ✅ | ⚠️ installed 2026-11-22: `KmdBringUp=0` (step 8), but DxgKrnl cannot set a display mode (code 43 / `0x1A8` param `0xA`) | `install-kmd-safe.ps1` + `bc250kmdtest` |
+| M5b | `BC250Kmd.sys` experimental render driver | Partial | ⚠️ Code 43 on 2026-11-22 and 2026-12-14, no desktop | Keep BC250Display active |
 | M6a | `libbc250` (escape API) + `bc250demo` | ✅ | ✅ fill+copy 64 KiB, color bars | `bc250demo` |
 | M6b | `libbc250wddm` (D3DKMT winsys) + `bc250kmdtest` | ✅ | ❌ blocked by the M5b display failure | `bc250kmdtest` |
 | M6c | Mesa RADV on Windows (Vulkan) | ❌ | ❌ | — |
@@ -33,6 +33,21 @@ cannot establish the cause of the original black screen.
 The staged display-only package was restored on the BC-250 without rebooting.
 Windows reported a 1920×1080 desktop and problem code 0. See
 [BOOT-RECOVERY.md](BOOT-RECOVERY.md) for the verified recovery procedure.
+
+The subsequent live trial of `5.7.9.391` reached GPU step 8 again. Queries
+1 and 47 succeeded, with no recorded segment query or mode commit. The
+kernel reported `0xC00000E5` and PnP Code 43. Fixing query 47 alone did
+not resolve startup. The user reported a frozen desktop. The fallback
+binding took effect but only worked after a power cycle.
+
+After that trial the source changed to report the reserved legacy version
+field consistently in both capability queries, declare the four-byte pitch
+and exclude overlapping copies. See Microsoft's
+[driver capabilities](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_drivercaps)
+and [presentation capabilities](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_presentationcaps).
+The KMD now records which stop callback ran to distinguish an ordinary stop
+from a [POST handoff](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_stop_device_and_release_post_display_ownership).
+The cause of Code 43 and reliable hot recovery remain open.
 
 The updated KMD handles the x64-only query and both segment descriptor layouts.
 It uses WDDM contexts for the two engines, validates and relocates supported

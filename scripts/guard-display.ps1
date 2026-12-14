@@ -9,8 +9,29 @@ $ErrorActionPreference = 'Stop'
 $state = Import-Clixml -LiteralPath "$PSScriptRoot\guard.xml"
 $log = Join-Path $PSScriptRoot 'guard.log'
 
+# A successful Start-ScheduledTask only queues the action. Acknowledge this
+# installation after the SYSTEM process has loaded its helpers and state.
+if ($state.TrialId) {
+    Set-Content -LiteralPath "$PSScriptRoot\ready.txt" -Value $state.TrialId -Encoding ASCII
+}
+
 try {
-    Start-Sleep -Seconds 90
+    # Only a failure reported by this installation may shorten the grace
+    # period. Avoid requiring WMI to be available early during startup.
+    $failed = $false
+    $pending = $state.TrialId
+    for ($second = 0; $second -lt 90; $second++) {
+        Start-Sleep -Seconds 1
+        if ($pending -and
+            (Get-Content -LiteralPath "$PSScriptRoot\failed.txt" -ErrorAction SilentlyContinue) -eq $state.TrialId) {
+            $pending = $false
+            $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).LastBootUpTime
+            if ($boot -and $boot -le $state.Armed) {
+                $failed = $true
+                break
+            }
+        }
+    }
     $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
     $live = $boot -le $state.Armed
     $since = if ($live) { $state.Armed } else { $boot }
@@ -24,12 +45,14 @@ try {
         # CM_PROB_NEED_RESTART is expected for a deferred live switch.
         if ($live -and $adapter.Problem -eq 14) { return }
         $reason = $null
-        if (-not $adapter.Started) {
+        if (-not $adapter.Started -or $adapter.Problem -ne 0) {
             $reason = "BC250Kmd did not start (PnP problem $($adapter.Problem))"
+        } elseif ($failed) {
+            $reason = 'The installer could not confirm a stable BC250Kmd display'
         } else {
             # A started devnode alone does not mean that a mode set succeeded.
             $video = Get-CimInstance Win32_VideoController | Where-Object PNPDeviceID -EQ $state.InstanceId
-            if (-not $video.CurrentHorizontalResolution -or -not $video.CurrentVerticalResolution) {
+            if ($video.ConfigManagerErrorCode -ne 0 -or -not $video.CurrentHorizontalResolution -or -not $video.CurrentVerticalResolution) {
                 $reason = 'No active display mode on the BC-250'
             }
             $events = Get-WinEvent -FilterHashtable @{

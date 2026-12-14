@@ -50,9 +50,6 @@ if ($reboot) {
     Write-Warning 'Windows requested a restart. The display driver is pending verification. No restart was initiated.'
     return
 }
-$bound = Get-Bc250Adapter
-if ($bound.InstanceId -ne $adapter.InstanceId -or $bound.Service -ne 'BC250Display' -or
-    $bound.Inf -ne $fallback.Inf -or -not $bound.Started) {
-    throw "Display recovery not confirmed: $($bound.Service) / $($bound.Inf), PnP problem $($bound.Problem)."
-}
-Write-Host "BC250Display is running on the BC-250 using $($bound.Inf)."
+$hash = Get-Bc250InfHash "$($fallback.Directory)\BC250Display.inf"
+$mode = Wait-Bc250DisplayMode $adapter.InstanceId 'BC250Display' $hash
+Write-Host "Windows reports BC250Display at $mode using $($fallback.Inf)."

@@ -20,7 +20,7 @@ Register offsets and init sequences are taken from the Linux `amdgpu` driver (MI
 | M4b RLC + CP graphics ring, PM4 | ✅ | ✅ |
 | M4d MEC compute queue + MEC firmware | ✅ | ✅ |
 | M5a command submission + GPU fill into the screen | ✅ | ✅ |
-| M5b `BC250Kmd.sys` experimental render driver | Builds, passes offline tests | ⚠️ Earlier build failed display startup. Revised driver awaits a live test. |
+| M5b `BC250Kmd.sys` experimental render driver | Builds, passes offline tests | ⚠️ Code 43 and a frozen desktop on Windows build 26100. Use BC250Display. |
 | M6a `libbc250` (escapes) + demo | ✅ | ✅ |
 | M6b `libbc250wddm` (D3DKMT winsys) + `bc250kmdtest` | ✅ | ❌ blocked by M5b display |
 | M6c Mesa RADV (Vulkan), M7 Direct3D | not started | — |
@@ -34,10 +34,11 @@ to a disabled BC250Kmd service with Code 32. Restoring the previously staged BC2
 package brought the desktop back at 1920×1080, 32 bpp, with PnP problem code 0 and
 developer mode off. No reboot was needed. See [recovery instructions](docs/BOOT-RECOVERY.md).
 
-BC250Kmd remains experimental. The updated adapter queries, native mode, command
-validation, paging, software frame pacing and presentation paths have offline tests.
-The new KMD still needs a live mode-set and submission test. Its x64 user-mode DLL
-is a stub. Hardware Direct3D and Vulkan rendering remain unavailable.
+**BC250Kmd version 5.7.9.391 froze the desktop on this board.** Windows briefly
+reported a started device and then stopped it with Code 43. The rollback task
+reselected BC250Display, but the screen only recovered after a power cycle.
+The subsequent source changes have only passed offline tests. The x64 user-mode
+DLL is a stub. Hardware Direct3D and Vulkan rendering remain unavailable.
 
 ### Layout
 
@@ -121,8 +122,8 @@ To go back to the Microsoft Basic Display Adapter:
 - **After installing `BC250Kmd` the machine seems not to boot**: see
   [`docs/BOOT-RECOVERY.md`](docs/BOOT-RECOVERY.md). Fastest path from Linux:
   `python3 tools/repair-windows-boot.py --apply`; from WinRE:
-  `scripts\recover-boot.ps1`. Use `scripts\install-kmd-safe.ps1` for future
-  KMD installs — it keeps a fallback and auto-reverts a failed adapter.
+  `scripts\recover-boot.ps1`. Check the paths and service names before using offline
+  repair tools. The automatic fallback cannot guarantee a working screen.
 
 ## License
 
