@@ -12,9 +12,27 @@ if ($blocks.Count -ne 1 -or -not $blocks[0].Extent.Text.Contains($restore)) {
 $guard = [scriptblock]::Create($blocks[0].Extent.Text.Replace($restore, 'Restore-MockDisplay'))
 
 function Start-Sleep { $result.Seconds++ }
-function Get-Content { $signal }
+function Get-Content {
+    param($LiteralPath)
+    if ($LiteralPath -like '*\bound.txt') {
+        if ($scenario -eq 'stalled bind' -or ($scenario -eq 'slow bind' -and $result.Seconds -lt 93)) { return 'old' }
+        return 'trial'
+    }
+    $signal
+}
 function Add-Content { param($LiteralPath, $Value) $result.Log += $Value }
-function Restore-MockDisplay { $result.Restored = $true }
+function Restore-MockDisplay {
+    $result.Restored = $true
+    if ($scenario -ne 'deferred restore') {
+        $adapter.Service = 'BC250Display'
+        $adapter.Inf = $state.FallbackInf
+    }
+}
+function Wait-Bc250DisplayMode {
+    if ($args[0] -ne $state.InstanceId -or $args[1] -ne 'BC250Display' -or $args[2] -ne 'match') { throw 'Unexpected mode check' }
+    $result.Checked = $true
+    if ($scenario -in 'failed restore', 'failed DOD boot') { throw 'Mock no stable mode' }
+}
 function Unregister-ScheduledTask { $result.Disarmed = $true }
 function Get-Bc250Adapter { $adapter }
 function Get-Bc250Fallback { @{ Inf = 'oem32.inf' } }
@@ -49,7 +67,7 @@ function Get-WinEvent([hashtable]$FilterHashtable) {
 
 # Fail closed if a new call or redirection bypasses these mocks.
 $mocks = 'Start-Sleep', 'Get-Content', 'Add-Content', 'Restore-MockDisplay', 'Unregister-ScheduledTask',
-         'Get-Bc250Adapter', 'Get-Bc250Fallback', 'Get-Bc250InfHash', 'Get-CimInstance', 'Get-WinEvent'
+         'Get-Bc250Adapter', 'Get-Bc250Fallback', 'Get-Bc250InfHash', 'Get-CimInstance', 'Get-WinEvent', 'Wait-Bc250DisplayMode'
 $unsafe = $guard.Ast.Find({
     param($node)
     $node -is [Management.Automation.Language.RedirectionAst] -or
@@ -66,6 +84,7 @@ foreach ($command in $commands) {
 }
 
 $state = @{ InstanceId = 'PCI\VEN_1002&DEV_13FE&REV_00\4&1234'; FallbackInf = 'oem32.inf'; Armed = Get-Date; KmdHash = 'match'; TrialId = 'trial' }
+$state.WaitForBind = $true
 $event549 = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>549</EventID></System>" +
     "<EventData><Data Name='GraphicsVendorId'>4098</Data><Data Name='Status'>3221225561</Data>" +
     "<Data Name='FailureReason'>3</Data></EventData></Event>"
@@ -75,6 +94,12 @@ $legacy = '<Event><EventData><Data>VEN_1002&amp;DEV_13FE</Data></EventData></Eve
 $cases = @(
     # Scenario, boot day relative to installation, problem, active mode, event, INF hash, restore, disarm
     @('live OK',          -1,  0, $true,  '', 'match', $false, $false),
+    @('slow bind',        -1,  0, $true,  '', 'match', $false, $false),
+    @('stalled bind',     -1, 43, $false, '', 'match', $false, $false),
+    @('deferred restore', -1, 43, $false, '', 'match', $true,  $false, 'trial'),
+    @('failed restore',   -1, 43, $false, '', 'match', $true,  $false, 'trial'),
+    @('failed DOD boot',   1, 43, $false, '', 'match', $false, $false),
+    @('healthy DOD boot',  1,  0, $true,  '', 'match', $false, $true),
     @('restart pending',  -1, 14, $false, '', 'match', $false, $false),
     @('live failure',     -1, 43, $false, '', 'match', $true,  $true),
     @('boot OK',           1,  0, $true,  '', 'match', $false, $true),
@@ -108,8 +133,28 @@ foreach ($case in $cases) {
     $boot = $state.Armed.AddDays($days)
     $adapter = @{ InstanceId = $state.InstanceId; Service = 'BC250Kmd'; Inf = 'oem33.inf'; Problem = $problem; Started = ($problem -eq 0) }
     $result = @{ Restored = $false; Disarmed = $false; Seconds = 0; Log = '' }
-    & $guard
+    if ($scenario -like '* DOD boot') {
+        $adapter.Service = 'BC250Display'
+        $adapter.Inf = $state.FallbackInf
+    }
+    $expectedError = switch ($scenario) {
+        'deferred restore' { 'BC250Display restore has not taken effect*' }
+        'failed restore' { 'Mock no stable mode' }
+        'failed DOD boot' { 'Mock no stable mode' }
+        'stalled bind' { 'Display installation is still pending*' }
+    }
+    try {
+        & $guard
+        if ($expectedError) { throw "Expected guard error for $scenario" }
+    } catch {
+        if (-not $expectedError -or $_.Exception.Message -notlike $expectedError) { throw }
+    }
+    if (($scenario -like '* DOD boot' -or ($wantRestore -and $scenario -ne 'deferred restore')) -and -not $result.Checked) {
+        throw "Missing fallback display check for $scenario"
+    }
     $seconds = if ($days -lt 0 -and $signal -eq 'trial') { 1 } else { 90 }
+    if ($scenario -eq 'slow bind') { $seconds = 93 }
+    if ($scenario -eq 'stalled bind') { $seconds = 210 }
     if ($result.Restored -ne $wantRestore -or $result.Disarmed -ne $wantDisarm -or $result.Seconds -ne $seconds) {
         throw "Guard failed for '$scenario': restored=$($result.Restored), disarmed=$($result.Disarmed)."
     }

@@ -34,12 +34,22 @@ try {
     }
     $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
     $live = $boot -le $state.Armed
+    if ($live -and $state.WaitForBind -and -not $failed) {
+        # Never race a second NewDev call against an outstanding installation.
+        # A new boot has no live installer and must ignore the previous marker.
+        for ($retry = 0; $retry -le 120; $retry++) {
+            if ((Get-Content -LiteralPath "$PSScriptRoot\bound.txt" -ErrorAction SilentlyContinue) -eq $state.TrialId) { break }
+            if ($retry -eq 120) { throw 'Display installation is still pending. Keeping the startup guard armed.' }
+            Start-Sleep -Seconds 1
+        }
+    }
     $since = if ($live) { $state.Armed } else { $boot }
     $adapter = Get-Bc250Adapter
     if ($adapter.InstanceId -ne $state.InstanceId) {
         throw 'The guarded adapter is no longer present.'
     }
 
+    $verifyFallback = -not $live -and $adapter.Service -eq 'BC250Display' -and $adapter.Inf -eq $state.FallbackInf
     if ($adapter.Service -eq 'BC250Kmd' -and $adapter.Inf -match '^oem\d+\.inf$' -and
         (Get-Bc250InfHash "$env:SystemRoot\INF\$($adapter.Inf)") -eq $state.KmdHash) {
         # CM_PROB_NEED_RESTART is expected for a deferred live switch.
@@ -104,8 +114,20 @@ try {
             }
             Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) $reason. Rebinding $($state.FallbackInf)."
             & "$PSScriptRoot\restore-display.ps1" *>&1 | Out-File -FilePath $log -Append -Encoding Default
+            $verifyFallback = $true
             $live = $false
         }
+    }
+
+    # A deferred restore can return normally with a restart warning.
+    if ($verifyFallback) {
+        $current = Get-Bc250Adapter
+        if ($current.InstanceId -ne $state.InstanceId -or $current.Service -ne 'BC250Display' -or
+            $current.Inf -ne $state.FallbackInf -or (Get-Bc250Fallback).Inf -ne $state.FallbackInf) {
+            throw 'BC250Display restore has not taken effect. Keeping the startup guard armed.'
+        }
+        $fallbackHash = Get-Bc250InfHash "$env:SystemRoot\INF\$($state.FallbackInf)"
+        $null = Wait-Bc250DisplayMode $state.InstanceId 'BC250Display' $fallbackHash
     }
 
     # A successful live switch still needs a first-boot check. If the hardware

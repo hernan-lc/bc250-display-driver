@@ -103,6 +103,7 @@ $trialId = [guid]::NewGuid().ToString()
 $kmdHash = Get-Bc250InfHash $inf
 [pscustomobject]@{
     TrialId = $trialId
+    WaitForBind = $true
     InstanceId = $adapter.InstanceId
     FallbackInf = $fallback.Inf
     KmdHash = $kmdHash
@@ -136,7 +137,12 @@ Write-Host "Live and first-boot checks armed in $guardDir."
 #    from this INF only, without deleting the fallback package.
 #    The INF sets StartType=3. Never enable a stale KMD image before installing its replacement.
 try {
-    $reboot = [BC250.DeviceSetup]::Bind($adapter.HardwareId, $inf)
+    try {
+        $reboot = [BC250.DeviceSetup]::Bind($adapter.HardwareId, $inf)
+    } finally {
+        # NewDev may still be switching the display after the guard's grace period.
+        Set-Content -LiteralPath "$guardDir\bound.txt" -Value $trialId -Encoding ASCII
+    }
     if ($reboot) {
         Write-Warning 'Windows requested a restart. The experimental driver is unverified. No restart was initiated.'
         return
