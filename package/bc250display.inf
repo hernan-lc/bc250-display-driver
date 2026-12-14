@@ -32,6 +32,13 @@ BC250Display.sys = 1
 [BC250_Inst]
 FeatureScore = F8
 CopyFiles    = BC250.Files
+AddReg       = BC250_DisplayOnly.AddReg
+
+[BC250_DisplayOnly.AddReg]
+; A previous BC250Kmd binding can leave its UMD names in this device's key.
+HKR,,UserModeDriverName,0x00000004
+HKR,,UserModeDriverNameWow,0x00000004
+HKR,,DeveloperMode,0x00010001,0
 
 [BC250_Inst.HW]
 AddReg = BC250_Msi.AddReg

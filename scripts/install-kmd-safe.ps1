@@ -34,6 +34,17 @@ if (-not (Test-Path $Firmware)) { throw "$Firmware not found. Run scripts\get-fi
 if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions -notmatch 'TESTSIGNING') {
     throw 'TESTSIGNING is off. Run scripts\install.ps1 -EnableTestSigning first.'
 }
+$cer = Join-Path $PackageDir 'BC250Display.cer'
+$hasCertificate = Test-Path -LiteralPath $cer
+if ($hasCertificate) {
+    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path -LiteralPath $cer).Path)
+}
+foreach ($file in 'BC250Kmd.sys', 'BC250Kmd.cat') {
+    $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $PackageDir $file)
+    if ($hasCertificate) {
+        if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "$file signer does not match $cer." }
+    } elseif ($signature.Status -ne 'Valid') { throw "$file is not trusted and no test certificate was supplied." }
+}
 if (-not $PSCmdlet.ShouldProcess($adapter.InstanceId, "Install experimental BC250Kmd using $inf with fallback $($fallback.Inf)")) {
     return
 }
@@ -64,13 +75,7 @@ foreach ($n in 'rlc', 'pfp', 'me', 'ce', 'mec') {
     $cp = Join-Path (Split-Path $Firmware) "cyan_skillfish2_$n.bin"
     if (Test-Path $cp) { Copy-Item $cp $fwDir -Force }
 }
-$cer = Join-Path $PackageDir 'BC250Display.cer'
-if (Test-Path -LiteralPath $cer) {
-    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path -LiteralPath $cer).Path)
-    foreach ($file in 'BC250Kmd.sys', 'BC250Kmd.cat') {
-        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $PackageDir $file)
-        if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "$file signer does not match $cer." }
-    }
+if ($hasCertificate) {
     foreach ($store in 'Root', 'TrustedPublisher') {
         certutil.exe -addstore -f $store $cer | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Failed to import $cer into $store." }

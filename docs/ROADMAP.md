@@ -22,15 +22,31 @@ experimental `BC250Kmd` driver), so a fresh install of `BC250Display` behaves li
 | M6c | Mesa RADV on Windows (Vulkan) | ❌ | ❌ | — |
 | M7 | Direct3D via DXVK | ❌ | ❌ | — |
 
-### Current state (2026-11-22)
+### Current state (2026-12-14)
 
-`BC250Kmd` was installed on real hardware for the first time. The kernel side works:
-`KmdBringUpStep=8` and `KmdBringUp=0` in the driver registry key. The display side does not:
-DxgKrnl cannot enable a path, producing a black screen. The offline registry repair has been
-applied (`BC250Kmd` disabled, `NOVGA` removed, fake UMD values cleared); the machine will come
-up with the Microsoft Basic Display Adapter until `BC250Display` is reinstalled with
-`install.ps1`. Recovery tooling and the full diagnosis are in
-[BOOT-RECOVERY.md](BOOT-RECOVERY.md).
+The original experimental driver reached `KmdBringUpStep=8` with status 0 but
+failed to produce a desktop. The recorded adapter query masks showed types 1 and
+47 only. Query 47 (`DXGKQAITYPE_64BITONLYCAPS`) returned `STATUS_NOT_SUPPORTED`
+for a four-byte output. This identifies a missing response. The trace alone
+cannot establish the cause of the original black screen.
+
+The staged display-only package was restored on the BC-250 without rebooting.
+Windows reported a 1920×1080 desktop and problem code 0. See
+[BOOT-RECOVERY.md](BOOT-RECOVERY.md) for the verified recovery procedure.
+
+The updated KMD handles the x64-only query and both segment descriptor layouts.
+It uses WDDM contexts for the two engines, validates and relocates supported
+commands, mirrors native 32-bit primary updates to the GOP surface and reports
+software frame timing at a nominal 60 Hz. The build exercises these paths offline
+using WDK structures and mock callbacks. Hardware acceptance still requires the
+KMD itself to start, commit a mode, display a stable desktop and pass `bc250kmdtest`.
+The working display-only driver remains the recommended desktop driver.
+
+The driver follows Microsoft's
+[context and device handle rules](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_vidschcaps)
+and [presentation patching contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_present).
+It keeps the older render capabilities because a [full WDDM 1.2 declaration](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/wddm-driver-and-feature-caps)
+requires additional features including DirectFlip and per-engine timeout recovery.
 
 ### Hardware findings (BC-250, cyan_skillfish2)
 
@@ -43,20 +59,15 @@ up with the Microsoft Basic Display Adapter until `BC250Display` is reinstalled 
 - CP graphics: the earlier stall (`CP_STAT=80008000`, PFP busy, ring rptr 0) was resolved by
   halting RLC and soft-resetting CP/RLC before loading microcode, and by loading MEC firmware
   as well; M4b and M4d are now verified on hardware (see commits `953e165`, `40a2bae`, `eb6749b`).
-- The GPU does not expose a usable display path from the kernel driver yet. With `BC250Kmd`
-  active, DxgKrnl logs event 549 (FailureReason 3) and emits `0x193 VIDEO_DXGKRNL_LIVEDUMP`
-  / `0x1A8 VIDEO_DXGKRNL_BLACK_SCREEN_LIVEDUMP` with parameter `0xA` ("monitor connected but
-  no mode set could enable a path"). The `UserModeDriverName=bc250umd.dll` placeholder in the
-  INF made this worse: that DLL does not exist, so dxgkrnl refuses to start the adapter.
-  The placeholder has been removed from `package/bc250kmd.inf`.
-- `NOVGA` in `SystemStartOptions` disables the Microsoft Basic Display Adapter fallback and
-  turns any display-driver failure into a black screen. It is removed by the recovery tools.
+- Earlier BC250Kmd trials logged event 549 and generated `0x193` and `0x1A8`
+  live dumps during display startup. The display-only adapter has a separate
+  initialization path and can work on this board independently of those failures.
 
 ## Test sequence on the BC-250
 
 ```powershell
 .\scripts\build.ps1
-.\scripts\get-firmware.ps1                 # cyan_skillfish2_{sdma,rlc,pfp,me,ce}.bin -> firmware\
+.\scripts\get-firmware.ps1                 # cyan_skillfish2_{sdma,rlc,pfp,me,ce,mec}.bin -> firmware\
 
 # A) display-only driver + escape tests
 .\scripts\install.ps1                      # as Administrator
@@ -65,40 +76,37 @@ up with the Microsoft Basic Display Adapter until `BC250Display` is reinstalled 
 .\out\Release\bc250ctl.exe fulltest firmware   # M3 + M2 + M4 + M4b
 .\out\Release\bc250ctl.exe submit-test     # M5a
 .\out\Release\bc250demo.exe                # M6a, color bars drawn by the GPU
+.\out\Release\bc250ctl.exe devmode off     # as Administrator
 
-# B) experimental full WDDM driver (reboot between steps)
-.\scripts\install-kmd-safe.ps1            # as Administrator (auto-revert on failure; see BOOT-RECOVERY.md)
-.\out\Release\bc250kmdtest.exe             # M6b: SDMA fill/copy (node 0), PM4 WRITE_DATA (node 1)
-.\scripts\uninstall-kmd.ps1                # back to BC250Display (works from Safe Mode)
+# B) Read-only preflight for an experimental trial
+.\scripts\install-kmd-safe.ps1 -WhatIf
 ```
 
-A wrong register sequence can hang the GPU. With `BC250Display` the display keeps working (scanout
-does not depend on SDMA/CP); reboot before trying again. `BC250Kmd` replaces the display driver: if the
-adapter fails to start you get the Microsoft Basic Display Adapter or a black screen. Use
-`install-kmd-safe.ps1` (it keeps a fallback and arms an auto-revert guard); if the screen stays black,
-run `scripts\recover-boot.ps1` from WinRE, or `.\scripts\uninstall-kmd.ps1` from Safe Mode (it removes
-the KMD packages and reinstalls `BC250Display`). See [BOOT-RECOVERY.md](BOOT-RECOVERY.md).
+For a planned hardware trial with recovery available, see [BOOT-RECOVERY.md](BOOT-RECOVERY.md).
+A real installation can blank the display or hang the GPU. After a successful switch and a
+verified active desktop, `out\Release\bc250kmdtest.exe` exercises SDMA fill and copy on
+node 0 and PM4 writes on node 1 if available. `scripts\restore-display.ps1` restores
+the staged display-only driver. Neither the installer nor the guard initiates a reboot.
 
 ## Known gaps and risks
 
-- **No user-mode D3D driver**: `BC250Kmd` registers no `UserModeDriverName`, so the Desktop Window
-  Manager cannot use the GPU; the desktop is expected to fall back to software composition.
-  Presents to the primary are copied by SDMA into the GOP scanout surface (no DCN flips, no vsync).
-  A placeholder `bc250umd.dll` was tried and removed: the DLL does not exist and dxgkrnl refuses
-  to start an adapter that names a missing UMD.
+- **Direct3D and Vulkan**. The x64 `bc250umd.dll` implements stub entry points
+  that return `E_NOTIMPL`. Hardware D3D and Vulkan remain unavailable.
+- **Display**. Only the native unrotated GOP mode is supported by BC250Kmd.
+  The software frame timer cannot synchronize to physical DCN scanout. Tearing
+  remains possible. Overlapping screen copies and scaling are unsupported.
 - **GFXOFF**: M4b disables the RLC↔SMU handshake (`RLC_PG_CNTL[23]`) so GFX stays powered.
   Before M4b, GC registers may read as `0`/`FFFFFFFF` if the SMU power-gated GFX.
 - **VRAM layout**: driver scratch at 64–72 MiB, `BC250Kmd` VRAM segment from 128 MiB to the end of
   BAR0/carve-out; BAR0 and the carve-out must be large enough (`bc250ctl info` shows both).
-- **VMID0 only**: every context shares one GPU address space (no per-process page tables yet), so
-  any submitted command buffer can reach all VRAM and GART memory. Fine for bring-up, not for
-  untrusted code.
-- **CP**: the MEC compute queue (HQD) now runs, but there is still no SH_MEM/VMID setup and no
-  shader dispatch.
-- **Paging**: VRAM↔system transfers are done with the CPU after waiting for SDMA idle.
-- **Watchdog risk**: bring-up uses long busy-waits (`KmdWaitIdle(2000000)` = up to 2 s of
-  `KeStallExecutionProcessor`, plus 100000-iteration MMIO polls). Watchdog live dumps were
-  observed; shorten/bound these before relying on the driver interactively.
+- **VMID0 only**. The KMD accepts a restricted command set with checked allocation
+  references. Hardware address spaces remain shared. The separate display-only
+  developer escapes can submit raw commands and should stay off on a regular desktop.
+- **CP**. The MEC compute queue runs in the bring-up tests. Shader dispatch,
+  SH_MEM programming and per-process virtual memory remain outstanding.
+- **Paging and timeouts**. CPU transfers through BAR0 wait for SDMA. The wait
+  yields after 50 short polls, with a two-second deadline. Other firmware/MMIO polls,
+  interrupt delivery and timeout recovery still require hardware stress testing.
 
 ## What M6c (Mesa RADV on Windows) still needs
 

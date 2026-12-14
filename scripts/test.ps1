@@ -44,6 +44,7 @@ try {
     Invoke-DriverTest kmd_packets kmd-packets
     Invoke-DriverTest kmd_client kmd-client
     Invoke-DriverTest kmd kmd -KernelHeaders -Kmd
+    & "$root\tests\display-guard.ps1"
 } finally {
     $env:LIB, $env:INCLUDE = $oldLib, $oldInclude
 }

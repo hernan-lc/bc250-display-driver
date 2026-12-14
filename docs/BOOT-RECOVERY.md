@@ -1,61 +1,60 @@
-# Boot / black-screen recovery
+# BC-250 display recovery
 
-If the machine appears not to turn on after installing `BC250Kmd`, it is almost
-always a **black screen**, not a power failure: Windows boots but dxgkrnl cannot
-perform a mode set (`0x1A8 VIDEO_DXGKRNL_BLACK_SCREEN_LIVEDUMP`, parameter `0xA`).
+## If Windows is accessible
 
-Typical cause: the experimental KMD becomes the primary display adapter
-(`FeatureScore 0xFA`), `BC250Display` is disabled or removed, and `NOVGA` in the
-boot options prevents the Microsoft Basic Display Adapter from taking over.
-
-**State of this machine (2026-11-22):** the offline repair from section 1 has already
-been applied. `BC250Kmd\Start=4`, `BC250Display\Start=3`, `NOVGA` removed from
-`SystemStartOptions`, and the fake `bc250umd.dll` values cleared. Backup:
-`C:\Windows\System32\config\SYSTEM.bc250-backup-20261122-090303`.
-The BC250Display driver package itself was deleted from the DriverStore by the old
-`install-kmd.ps1`, so reinstall it with `.\scripts\install.ps1` once you have a desktop.
-
-## Three ways out, fastest first
-
-### 1. From Linux, with the Windows partition mounted (this session)
-
-```bash
-pip install python-registry
-python3 tools/repair-windows-boot.py            # dry run
-python3 tools/repair-windows-boot.py --apply    # writes + timestamped backups
-```
-
-It disables `BC250Kmd`, re-enables `BC250Display`, empties the fake
-`bc250umd.dll` UMD registration, removes `NOVGA` from `SystemStartOptions` and
-from the BCD if present. Requires `python-registry` and read-write mounts of the
-Windows partition (`/run/media/meme/WINDOWS`) and the ESP (`/run/media/meme/SYSTEM`).
-
-### 2. From WinRE (works even with no display at all)
-
-Boot to WinRE (Shift+Restart, recovery USB, or three forced shutdowns), open a
-Command Prompt / PowerShell and run:
-
-```cmd
-powershell -ExecutionPolicy Bypass -File C:\src\bc250\scripts\recover-boot.ps1
-```
-
-Then reboot. Once you have a desktop, restore the display-only driver:
+Run the read-only check in 64-bit PowerShell.
 
 ```powershell
-cd C:\src\bc250
-.\scripts\install.ps1
+.\scripts\restore-display.ps1 -WhatIf
 ```
 
-### 3. Prevent it next time
+If it finds one BC-250 and verifies its staged BC250Display package, use an
+administrator PowerShell session for the repair. The screen may blink.
 
-Use `scripts/install-kmd-safe.ps1` instead of `install-kmd.ps1`. It:
+```powershell
+.\scripts\restore-display.ps1
+pnputil.exe /enum-devices /class Display /connected
+.\out\Release\bc250ctl.exe info
+```
 
-- backs up the SYSTEM hive and creates a restore point,
-- keeps `BC250Display` installed as fallback,
-- removes `NOVGA` so the Basic Display Adapter can be used,
-- registers a one-shot `BC250-DisplayGuard` task that detects a failed adapter
-  (DxgKrnl event 549 / device problem / fresh live dump) within 90 s of boot,
-  reverts the driver and reboots by itself.
+The script switches the exact hardware ID to the signed display-only package
+already in the DriverStore and disables developer mode on the recovered adapter.
+It leaves boot settings, trusted certificates and power options alone. It never
+forces a reboot. If Windows requests a restart, the new binding remains unverified
+until after that restart. If no staged fallback exists, see the [display-only
+installation instructions](../README.md#install-on-the-bc-250).
+
+On 2026-12-14 the connected `DEV_13FE` adapter reported Code 32. The selected
+`oem33.inf` pointed to a disabled BC250Kmd service whose driver image was missing.
+The previous `oem32.inf` package was intact. Rebinding it restored the display at
+1920×1080, 32 bpp, with PnP problem 0 and developer mode off, without a reboot.
+OEM numbers vary across installations. The recovery tool discovers them.
+
+## If the display stays black
+
+Try Safe Mode and the staged recovery above. If you cannot reach Windows, the
+repository also includes [a Linux offline repair tool](../tools/repair-windows-boot.py)
+and [a WinRE script](../scripts/recover-boot.ps1). These modify offline system
+settings and assume specific paths. Verify the Windows volume and backup before
+using either one. The Linux tool defaults to a dry run. After an offline service
+repair, check the actual display binding again. A disabled KMD can remain selected
+and cause Code 32.
+
+## Before a future experimental trial
+
+`scripts\install-kmd-safe.ps1 -WhatIf` checks the current display binding,
+fallback package, required files, test-signing mode and package signer. The
+installer requires a running BC250Display fallback. A real installation backs up
+SYSTEM, attempts a restore point, imports the supplied test certificate, stages
+the KMD and starts a guard before switching drivers. Only use a package you trust.
+
+The guard checks the same adapter and attempted package after about 90 seconds
+and again on the first boot. It checks PnP status, the active resolution and
+recent matching DxgKrnl failures. When a failure is detected it attempts to
+rebind the verified display-only package. Check
+`%SystemRoot%\System32\BC250Guard\guard.log` for rollback attempts. The guard
+does not edit boot options, force a restart, or guarantee recovery from a hang,
+a failed boot or a black image with a valid mode.
 
 ## Diagnosis cheat sheet
 
@@ -65,12 +64,11 @@ Use `scripts/install-kmd-safe.ps1` instead of `install-kmd.ps1`. It:
 | `0x1A8` live dump, param 1 `0xA` | same | monitor connected, no mode set succeeded |
 | Event 549, `FailureReason=3` | `Microsoft-Windows-DxgKrnl-Admin.evtx` | adapter/DDI start failure |
 | `Start=4` on `BC250Display` | SYSTEM hive | fallback driver disabled |
-| `NOVGA` in `SystemStartOptions` | SYSTEM hive | Basic Display Adapter disabled |
-| `UserModeDriverName=bc250umd.dll` | display class key | UMD does not exist; dxgkrnl cannot start adapter |
+| `NOVGA` in `SystemStartOptions` | SYSTEM hive | Recorded on the working GOP desktop too. Check the live adapter binding separately. |
+| `KmdQueryFailType=47` and `0xC00000BB` | display class key | older KMD rejected a four-byte 64-bit capabilities query |
+| `KmdVidPnPaths` and `KmdVidPnStatus` | display class key | path count and result of the latest recorded KMD mode commit |
 
 ## Caveat
 
-If there is truly no fan spin / no LEDs / no POST, this is **not** a driver
-problem — none of the above applies. The logs in this case showed Windows
-booting normally until the black screen, so the software recovery is the right
-first step.
+These steps require a machine that can complete firmware startup. If there
+is no power or no POST, check the hardware before attempting Windows recovery.
