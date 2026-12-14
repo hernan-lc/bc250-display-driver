@@ -67,6 +67,12 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     BDD_ASSERT(pNumberOfChildren != NULL);
 
     Bc250Trace(m_pPhysicalDevice, L"Bc250StartStep", 1);
+    // Both registered drivers require the WIN8 POST handoff. Check the
+    // callback table before reading the WIN8 extension of DXGK_START_INFO.
+    const SIZE_T required = FIELD_OFFSET(DXGKRNL_INTERFACE, DxgkCbAcquirePostDisplayOwnership) +
+                            sizeof(pDxgkInterface->DxgkCbAcquirePostDisplayOwnership);
+    if (pDxgkInterface->Size < required || !pDxgkInterface->DxgkCbGetDeviceInformation ||
+        !pDxgkInterface->DxgkCbAcquirePostDisplayOwnership) return STATUS_NOT_SUPPORTED;
     RtlCopyMemory(&m_StartInfo, pDxgkStartInfo, sizeof(m_StartInfo));
     // dxgkrnl fills the interface for the version we declared; never copy past its Size
     RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));

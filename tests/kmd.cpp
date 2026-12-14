@@ -133,7 +133,7 @@ static UINT lastNode, lastSize, lastFence;
 void BC250_GPU::KmdSubmit(ULONGLONG, ULONG size, ULONG fence) { lastNode = 0; lastSize = size; lastFence = fence; }
 void BC250_GPU::KmdSubmitCp(ULONGLONG, ULONG size, ULONG fence) { lastNode = 1; lastSize = size; lastFence = fence; }
 
-static int TestRegistration(BASIC_DISPLAY_DRIVER& adapter)
+static int TestRegistration()
 {
     DRIVER_OBJECT driver = {};
     UNICODE_STRING path = {};
@@ -157,25 +157,254 @@ static int TestRegistration(BASIC_DISPLAY_DRIVER& adapter)
     CHECK(d.DxgkDdiQueryVidPnHWCapability && d.DxgkDdiGetScanLine && d.DxgkDdiControlInterrupt && d.DxgkDdiStopCapture);
     CHECK(d.DxgkDdiStopDeviceAndReleasePostDisplayOwnership && d.DxgkDdiSystemDisplayEnable && d.DxgkDdiSystemDisplayWrite);
     CHECK(d.DxgkDdiPresent == KmdPresent && d.DxgkDdiRender == KmdRender && d.DxgkDdiRenderKm == KmdRenderKm);
+    return 0;
+}
 
+static int TestGdiSurfaces(BASIC_DISPLAY_DRIVER& adapter)
+{
+    D3DKMDT_GDISURFACEDATA s = {};
+    s.Width = 65;
+    s.Height = 129;
+    s.Pitch = MAXULONG;
+    BC250_KMD_ALLOC_DESC desc = {};
+    DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA q = {};
+    q.StandardAllocationType = D3DKMDT_STANDARDALLOCATION_GDISURFACE;
+    q.pCreateGdiSurfaceData = &s;
+    const auto describe = registered.DxgkDdiGetStandardAllocationDriverData;
+    CHECK(describe(&adapter, &q) == STATUS_SUCCESS && q.AllocationPrivateDriverDataSize == sizeof(desc));
+    CHECK(s.Pitch == MAXULONG && !q.ResourcePrivateDriverDataSize);
+    q.pAllocationPrivateDriverData = &desc;
+    const D3DKMDT_GDISURFACETYPE types[] = {
+        D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE, D3DKMDT_GDISURFACE_TEXTURE, D3DKMDT_GDISURFACE_STAGING
+    };
+    const D3DDDIFORMAT formats[] = { D3DDDIFMT_X8R8G8B8, D3DDDIFMT_A8R8G8B8 };
+    for (auto format : formats)
+    {
+        s.Format = format;
+        for (auto type : types)
+        {
+            s.Type = type;
+            CHECK(describe(&adapter, &q) == STATUS_SUCCESS && s.Pitch == 512 && desc.Size == 131072);
+            DXGK_ALLOCATIONINFO info = {};
+            info.pPrivateDriverData = &desc;
+            info.PrivateDriverDataSize = sizeof(desc);
+            DXGKARG_CREATEALLOCATION create = {};
+            create.NumAllocations = 1;
+            create.pAllocationInfo = &info;
+            CHECK(KmdCreateAllocation(&adapter, &create) == STATUS_SUCCESS);
+            const bool cpu = type == D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE;
+            CHECK((info.Flags.CpuVisible != 0) == cpu && info.SupportedReadSegmentSet == (cpu ? 2u : 3u));
+            CHECK(info.SupportedWriteSegmentSet == info.SupportedReadSegmentSet);
+            DXGKARG_DESCRIBEALLOCATION details = {};
+            details.hAllocation = info.hAllocation;
+            CHECK(KmdDescribeAllocation(&adapter, &details) == STATUS_SUCCESS && details.Format == format);
+            CHECK(details.Width == s.Width && details.Height == s.Height);
+            DXGKARG_DESTROYALLOCATION destroy = {};
+            destroy.NumAllocations = 1;
+            destroy.pAllocationList = &info.hAllocation;
+            CHECK(KmdDestroyAllocation(&adapter, &destroy) == STATUS_SUCCESS && !outstanding);
+        }
+    }
+    s.Type = D3DKMDT_GDISURFACE_EXISTINGSYSMEM;
+    CHECK(describe(&adapter, &q) == STATUS_NOT_SUPPORTED);
+    s.Type = D3DKMDT_GDISURFACE_TEXTURE;
+    s.Flags.Value = 1;
+    CHECK(describe(&adapter, &q) == STATUS_INVALID_PARAMETER);
+    s.Flags.Value = 0;
+    s.Format = D3DDDIFMT_A8;
+    CHECK(describe(&adapter, &q) == STATUS_NOT_SUPPORTED);
+    return 0;
+}
+
+static int TestRenderKm(BASIC_DISPLAY_DRIVER& adapter)
+{
     KMD_DEVICE device = { &adapter, NULL };
     KMD_CONTEXT context = { &device, 0 };
-    DXGK_RENDERKM_COMMAND command = {};
-    command.OpCode = DXGK_GDIOP_COLORFILL;
-    command.CommandSize = sizeof(command);
-    UINT dma = 0xAABBCCDD;
-    D3DDDI_PATCHLOCATIONLIST patch = {};
-    patch.DriverId = 0x1234;
-    DXGKARG_RENDER args = {};
-    args.pCommand = &command;
-    args.CommandLength = sizeof(command);
-    args.pDmaBuffer = &dma;
+    const auto render = registered.DxgkDdiRenderKm;
+    // Non-Present indices and different padded pitches expose swapped source
+    // and destination references even when both rectangles have the same size.
+    KMD_ALLOCATION src = {}, dst = {};
+    CHECK(DescribeSurface(&src.Desc, 63, 24, D3DDDIFMT_X8R8G8B8, BC250_KMD_ALLOC_STAGING | BC250_KMD_ALLOC_CPUVISIBLE));
+    CHECK(DescribeSurface(&dst.Desc, 96, 18, D3DDDIFMT_X8R8G8B8, BC250_KMD_ALLOC_CPUVISIBLE));
+    CHECK(src.Desc.Pitch == 256 && dst.Desc.Pitch == 512);
+    DXGK_ALLOCATIONLIST list[6] = {};
+    list[3].hDeviceSpecificAllocation = &src;
+    list[3].SegmentId = BC250_KMD_SEGMENT_APERTURE;
+    list[3].PhysicalAddress.QuadPart = 0x100000;
+    list[5].hDeviceSpecificAllocation = &dst;
+    list[5].SegmentId = BC250_KMD_SEGMENT_VRAM;
+    list[5].PhysicalAddress.QuadPart = 0xF408000000ll;
+    list[5].WriteOperation = 1;
+
+    DXGK_RENDERKM_COMMAND commands[4] = {};
+    commands[0].OpCode = DXGK_GDIOP_COLORFILL;
+    commands[0].CommandSize = sizeof(commands[0]);
+    auto& fill = commands[0].Command.ColorFill;
+    fill.DstAllocationIndex = 5;
+    fill.DstRect = { 7, 2, 12, 4 };
+    fill.Color = 0xFF224466;
+    fill.Rop = DXGK_GDIROPCF_PATCOPY;
+    commands[1].OpCode = DXGK_GDIOP_ESCAPE;
+    commands[1].CommandSize = 2 * sizeof(commands[0]); // third record is opaque payload
+    commands[3].OpCode = DXGK_GDIOP_BITBLT;
+    commands[3].CommandSize = sizeof(commands[0]);
+    auto& blt = commands[3].Command.BitBlt;
+    blt.SrcAllocationIndex = 3;
+    blt.DstAllocationIndex = 5;
+    blt.SrcPitch = src.Desc.Pitch;
+    blt.DstPitch = dst.Desc.Pitch;
+    blt.SrcRect = { 2, 3, 18, 8 };
+    blt.DstRect = { 9, 4, 25, 9 };
+    RECT clips[] = { { 12, 5, 15, 7 }, { 17, 8, 23, 9 } };
+    blt.pSubRects = clips;
+    blt.NumSubRects = ARRAYSIZE(clips);
+    blt.Rop = DXGK_GDIROP_SRCCOPY;
+
+    ULONG dma[40] = {};
+    D3DDDI_PATCHLOCATIONLIST patches[12] = {};
+    DXGKARG_RENDER batch = {};
+    batch.pAllocationList = list;
+    batch.AllocationListSize = ARRAYSIZE(list);
+    batch.pCommand = commands;
+    batch.CommandLength = sizeof(commands);
+    batch.pDmaBuffer = dma;
+    batch.DmaSize = sizeof(dma);
+    batch.pPatchLocationListOut = patches;
+    batch.PatchLocationListOutSize = ARRAYSIZE(patches);
+
+    // Exhaust the DMA buffer after two fills and the first clipped copy.
+    auto args = batch;
+    args.DmaSize = 17 * sizeof(ULONG);
+    dma[17] = 0xAABBCCDD;
+    patches[4].DriverId = 0x1234;
+    CHECK(render(&context, &args) == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    CHECK(args.MultipassOffset == 3 && args.pDmaBuffer == dma + 17 && args.pPatchLocationListOut == patches + 4);
+    CHECK(dma[17] == 0xAABBCCDD && patches[4].DriverId == 0x1234);
+    CHECK(dma[0] == 0x8000000B && dma[1] == 0x08000000 + 2 * 512 + 28 && dma[2] == 0xF4);
+    CHECK(dma[3] == fill.Color && dma[4] == 19 && dma[6] == dma[1] + 512);
+    CHECK(patches[0].AllocationIndex == 5 && patches[0].PatchOffset == 4 && patches[0].DriverId == 20);
+    CHECK(patches[1].AllocationOffset == 3 * 512 + 28 && patches[1].PatchOffset == 24);
+    CHECK(dma[10] == 1 && dma[11] == 11 && !dma[12]);
+    CHECK(dma[13] == 0x100000 + 4 * 256 + 20 && dma[14] == 0);
+    CHECK(dma[15] == 0x08000000 + 5 * 512 + 48 && dma[16] == 0xF4);
+    CHECK(patches[2].AllocationIndex == 3 && patches[2].PatchOffset == 52 && patches[2].DriverId == 12);
+    CHECK(patches[3].AllocationIndex == 5 && patches[3].PatchOffset == 60 && patches[3].DriverId == 12);
+
+    // A row must stay intact if only one of its two patch slots remains.
+    args.pDmaBuffer = dma;
     args.DmaSize = sizeof(dma);
-    args.pPatchLocationListOut = &patch;
-    args.PatchLocationListOutSize = 1;
-    CHECK(d.DxgkDdiRenderKm(&context, &args) == STATUS_NOT_SUPPORTED);
-    CHECK(args.pDmaBuffer == &dma && dma == 0xAABBCCDD && !args.MultipassOffset);
-    CHECK(args.pPatchLocationListOut == &patch && patch.DriverId == 0x1234 && !outstanding);
+    args.pPatchLocationListOut = patches;
+    args.PatchLocationListOutSize = 3;
+    patches[2].DriverId = 0x1234;
+    dma[7] = 0xAABBCCDD;
+    CHECK(render(&context, &args) == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    CHECK(args.MultipassOffset == 4 && args.pDmaBuffer == dma + 7 && args.pPatchLocationListOut == patches + 2);
+    CHECK(dma[7] == 0xAABBCCDD && patches[2].DriverId == 0x1234);
+    CHECK(patches[0].AllocationOffset == 5 * 256 + 20 && patches[0].PatchOffset == 12);
+    CHECK(patches[1].AllocationOffset == 6 * 512 + 48 && patches[1].PatchOffset == 20);
+    args.pDmaBuffer = dma;
+    args.pPatchLocationListOut = patches;
+    CHECK(render(&context, &args) == STATUS_SUCCESS && !args.MultipassOffset);
+    CHECK(args.pDmaBuffer == dma + 7 && args.pPatchLocationListOut == patches + 2 && dma[1] == 23);
+    CHECK(patches[0].AllocationOffset == 7 * 256 + 40 && patches[0].DriverId == 24);
+    CHECK(patches[1].AllocationOffset == 8 * 512 + 68 && patches[1].DriverId == 24);
+
+    args = batch;
+    args.pCommand = commands + 1;
+    args.CommandLength = commands[1].CommandSize;
+    args.pAllocationList = NULL;
+    args.AllocationListSize = 0;
+    CHECK(render(&context, &args) == STATUS_SUCCESS && args.pDmaBuffer == dma && args.pPatchLocationListOut == patches);
+
+    // Standalone, unclipped ARGB copy at the right/bottom edge.
+    src.Desc.Format = dst.Desc.Format = D3DDDIFMT_A8R8G8B8;
+    auto copy = commands[3];
+    copy.Command.BitBlt.NumSubRects = 0;
+    copy.Command.BitBlt.pSubRects = NULL;
+    copy.Command.BitBlt.SrcRect = { 47, 23, 63, 24 };
+    copy.Command.BitBlt.DstRect = { 80, 17, 96, 18 };
+    args = batch;
+    args.pCommand = &copy;
+    args.CommandLength = sizeof(copy);
+    CHECK(render(&context, &args) == STATUS_SUCCESS && args.pDmaBuffer == dma + 7 && dma[1] == 63);
+    CHECK(patches[0].AllocationOffset == 23 * 256 + 47 * 4 && patches[1].AllocationOffset == 17 * 512 + 80 * 4);
+
+    auto rejected = [&](const DXGK_RENDERKM_COMMAND& cmd) {
+        auto bad = batch;
+        bad.pCommand = &cmd;
+        bad.CommandLength = sizeof(cmd);
+        return !NT_SUCCESS(render(&context, &bad));
+    };
+    auto invalid = commands[0];
+    invalid.CommandSize = 0;
+    CHECK(rejected(invalid));
+    invalid.CommandSize = offsetof(DXGK_RENDERKM_COMMAND, Command) + sizeof(DXGK_GDIARG_COLORFILL) - 1;
+    CHECK(rejected(invalid));
+    invalid.CommandSize = sizeof(invalid) + 1;
+    CHECK(rejected(invalid));
+    invalid = commands[0];
+    invalid.OpCode = DXGK_GDIOP_ALPHABLEND;
+    CHECK(rejected(invalid));
+    args = batch;
+    args.CommandLength = offsetof(DXGK_RENDERKM_COMMAND, Command) - 1;
+    CHECK(!NT_SUCCESS(render(&context, &args)));
+    // Invalid tails and resume positions must fail before publishing even
+    // the valid PATCOPY prefix into the DMA and relocation buffers.
+    dma[0] = 0xAABBCCDD;
+    patches[0].DriverId = 0x1234;
+    args = batch;
+    --args.CommandLength;
+    CHECK(!NT_SUCCESS(render(&context, &args)));
+    CHECK(args.pDmaBuffer == dma && args.pPatchLocationListOut == patches);
+    args = batch;
+    args.MultipassOffset = 6;
+    CHECK(!NT_SUCCESS(render(&context, &args)));
+    CHECK(dma[0] == 0xAABBCCDD && patches[0].DriverId == 0x1234);
+    fill.Rop = DXGK_GDIROPCF_PATINVERT;
+    CHECK(rejected(commands[0]));
+    fill.Rop = DXGK_GDIROPCF_PATCOPY;
+    dst.Desc.Flags |= BC250_KMD_ALLOC_PRIMARY;
+    CHECK(rejected(commands[0]));
+    dst.Desc.Flags &= ~BC250_KMD_ALLOC_PRIMARY;
+    fill.DstAllocationIndex = ARRAYSIZE(list);
+    CHECK(rejected(commands[0]));
+    blt.Rop = DXGK_GDIROP_SRCINVERT;
+    CHECK(rejected(commands[3]));
+    blt.Rop = DXGK_GDIROP_SRCCOPY;
+    blt.NumSubRects = 65536;
+    CHECK(rejected(commands[3]));
+    blt.NumSubRects = 1;
+    blt.pSubRects = NULL;
+    CHECK(rejected(commands[3]));
+    blt.pSubRects = clips;
+    clips[0].left = 8;
+    CHECK(rejected(commands[3]));
+    auto& edge = copy.Command.BitBlt;
+    ++edge.SrcRect.right;
+    ++edge.DstRect.right;
+    CHECK(rejected(copy));
+    --edge.SrcRect.right;
+    --edge.DstRect.right;
+    edge.SrcPitch += 4;
+    CHECK(rejected(copy));
+    src.Desc.Flags = BC250_KMD_ALLOC_CPUVISIBLE;
+    args = batch;
+    args.pCommand = &copy;
+    args.CommandLength = sizeof(copy);
+    CHECK(render(&context, &args) == STATUS_SUCCESS && patches[0].AllocationOffset == 23 * 256 + 47 * 4);
+    edge.SrcAllocationIndex = 5;
+    edge.SrcPitch = edge.DstPitch;
+    edge.SrcRect = edge.DstRect;
+    CHECK(rejected(copy));
+    clips[0].left = 12;
+    list[5].WriteOperation = 0;
+    CHECK(rejected(commands[3]));
+    list[5].WriteOperation = 1;
+    src.Desc.Format = D3DDDIFMT_X8R8G8B8;
+    CHECK(rejected(commands[3]));
+    src.Desc.Format = dst.Desc.Format;
+    context.NodeOrdinal = 1;
+    CHECK(rejected(commands[3]) && !outstanding);
     return 0;
 }
 
@@ -206,7 +435,7 @@ template<class T, class D> static int TestSegments(BASIC_DISPLAY_DRIVER& adapter
 int main()
 {
     BASIC_DISPLAY_DRIVER adapter(NULL);
-    int line = TestRegistration(adapter);
+    int line = TestRegistration();
     if (line) return line;
     DXGK_START_INFO start = {};
     DXGKRNL_INTERFACE interfaceData = {};
@@ -271,6 +500,10 @@ int main()
     line = TestSegments<DXGK_QUERYSEGMENTOUT, DXGK_SEGMENTDESCRIPTOR>(adapter, DXGKQAITYPE_QUERYSEGMENT);
     if (line) return line;
     line = TestSegments<DXGK_QUERYSEGMENTOUT3, DXGK_SEGMENTDESCRIPTOR3>(adapter, DXGKQAITYPE_QUERYSEGMENT3);
+    if (line) return line;
+    line = TestGdiSurfaces(adapter);
+    if (line) return line;
+    line = TestRenderKm(adapter);
     if (line) return line;
 
     KMD_DEVICE device = { &adapter, NULL };

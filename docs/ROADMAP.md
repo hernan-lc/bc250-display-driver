@@ -48,17 +48,31 @@ and [presentation capabilities](https://learn.microsoft.com/en-us/windows-hardwa
 The KMD now records which stop callback ran to distinguish an ordinary stop
 from a [POST handoff](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_stop_device_and_release_post_display_ownership).
 The corresponding DxgKrnl event 549 reported `0xC0000059` (revision mismatch).
-The specific rejected field and reliable hot recovery remain open. The new
-driver registers `DxgkDdiRenderKm` separately and rejects GDI command buffers
-without routing them to the private SDMA/PM4 parser. Windows [validates the
-mandatory features of a WDDM 1.2 driver](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/wddm-v1-2-driver-enforcement).
-Registering this callback alone does not provide GDI acceleration.
+Windows [validates the mandatory features of a WDDM 1.2 driver](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/wddm-v1-2-driver-enforcement).
 
 The KMD now reads the firmware files and fixes the node count during
 `StartDevice`. It waits for VidMm's first valid segment descriptor array
 before programming GART, interrupts, PSP and command rings. A failure after
 the two recorded capability queries therefore skips those hardware writes.
-This sequence is covered by a host test. Live KMD acceptance is still pending.
+This sequence is covered by a host test.
+
+The `5.44.33.754` live trial on build 26100 acquired the 1920×1080 POST
+surface. After `StartDevice` the only recorded query was `DRIVERCAPS`
+(masks `2` and `0`, `KmdCapsReported=0`). The query returned success.
+DxgKrnl logged event 549 with `0xC0000059` and reason 3 again. Windows
+reported Code 43 before a segment query or mode commit. Preparation passed,
+engine startup stayed pending at step 4 and the POST release path returned
+1920×1080. The guard recovered BC250Display live. The event does not name
+the rejected field. Neither zero nor `0x1000` produced a working KMD.
+
+The next source changes cover part of [GDI buffer translation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_renderkm)
+in host tests. `DxgkDdiRenderKm` handles solid PATCOPY fills and SRCCOPY
+between separate off-screen RGB32 surfaces. It validates the batch before
+emitting SDMA packets and relocations, and resumes across clipped rows.
+[CPU-visible staging surfaces](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmdt/ne-d3dkmdt-_d3dkmdt_gdisurfacetype)
+use the coherent aperture. Other required operations and formats are missing.
+`SupportKernelModeCommandBuffer` stays clear. These changes run downstream
+of the failed capability check and have not resolved Code 43.
 
 The updated KMD handles the x64-only query and both segment descriptor layouts.
 It uses WDDM contexts for the two engines, validates and relocates supported

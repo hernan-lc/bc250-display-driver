@@ -55,8 +55,12 @@ developer mode off. No reboot was needed. See [recovery instructions](docs/BOOT-
 **BC250Kmd version 5.7.9.391 froze the desktop on this board.** Windows briefly
 reported a started device and then stopped it with Code 43. The rollback task
 reselected BC250Display, but the screen only recovered after a power cycle.
-The subsequent source changes have only passed offline tests. The x64 user-mode
-DLL is a stub. Hardware Direct3D and Vulkan rendering remain unavailable.
+**BC250Kmd 5.44.33.754 also failed with Code 43.** Windows rejected the
+adapter after querying its capabilities, before GPU engine startup. The
+guard restored BC250Display at 1920×1080 without a reboot. We removed the
+failed package and its certificate. The later off-screen GDI changes have
+only passed host tests. The x64 user-mode DLL is a stub. Hardware Direct3D
+and Vulkan rendering remain unavailable.
 
 ### Layout
 

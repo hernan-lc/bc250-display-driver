@@ -58,6 +58,12 @@ NTSTATUS KmdStartDevice(_In_ VOID* pCtx, _In_ DXGK_START_INFO* pStartInfo, _In_ 
 {
     PAGED_CODE();
     BASIC_DISPLAY_DRIVER* adapter = Adapter(pCtx);
+    Bc250Trace(adapter->Pdo(), L"KmdInterfaceSize", pDxgk->Size);
+    Bc250Trace(adapter->Pdo(), L"KmdInterfaceVersion", pDxgk->Size >= 2 * sizeof(ULONG) ? pDxgk->Version : 0);
+    Bc250Trace(adapter->Pdo(), L"KmdCapsSize", 0);
+    Bc250Trace(adapter->Pdo(), L"KmdCapsReported", MAXULONG);
+    Bc250Trace(adapter->Pdo(), L"KmdPreStartQueryMask", adapter->KmdQueryMask[0]);
+    Bc250Trace(adapter->Pdo(), L"KmdPreStartQueryMaskHi", adapter->KmdQueryMask[1]);
     adapter->KmdQueryMask[0] = adapter->KmdQueryMask[1] = 0;
     Bc250Trace(adapter->Pdo(), L"KmdQueryFailStatus", STATUS_SUCCESS);
     Bc250Trace(adapter->Pdo(), L"KmdQueryFailType", 0);
@@ -153,6 +159,7 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
 
     case DXGKQAITYPE_DRIVERCAPS:
     {
+        Bc250Trace(Adapter(hAdapter)->Pdo(), L"KmdCapsSize", p->OutputDataSize);
         // WIN8-sized buffer (see BDD QueryAdapterInfo): fill only what the declared version has
         const SIZE_T Win8CapsSize = FIELD_OFFSET(DXGK_DRIVERCAPS, SupportSmoothRotation) + sizeof(BOOLEAN);
         if (p->OutputDataSize < Win8CapsSize) return STATUS_BUFFER_TOO_SMALL;
@@ -431,8 +438,21 @@ NTSTATUS APIENTRY KmdGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
     case D3DKMDT_STANDARDALLOCATION_GDISURFACE:
     {
         D3DKMDT_GDISURFACEDATA* s = p->pCreateGdiSurfaceData;
-        if (!s || !DescribeSurface(d, s->Width, s->Height, s->Format, BC250_KMD_ALLOC_CPUVISIBLE))
+        if (!s || s->Flags.Value) return STATUS_INVALID_PARAMETER;
+        UINT flags = 0;
+        switch (s->Type)
+        {
+        case D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE:
+            // A linear CPU staging surface must stay in the coherent aperture.
+            flags = BC250_KMD_ALLOC_STAGING | BC250_KMD_ALLOC_CPUVISIBLE;
+            break;
+        case D3DKMDT_GDISURFACE_TEXTURE:
+        case D3DKMDT_GDISURFACE_STAGING:
+            break;
+        default:
             return STATUS_NOT_SUPPORTED;
+        }
+        if (!DescribeSurface(d, s->Width, s->Height, s->Format, flags)) return STATUS_NOT_SUPPORTED;
         s->Pitch = d->Pitch;
         break;
     }
@@ -837,18 +857,6 @@ NTSTATUS APIENTRY KmdBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_
 // Render / Present
 // ----------------------------------------------------------------------------------------------
 
-// RenderKm receives DXGK_RENDERKM_COMMAND records from GDI. Keep these out
-// of the UMD packet translator while SupportKernelModeCommandBuffer is clear.
-static DXGKDDI_RENDERKM KmdRenderKm;
-_Use_decl_annotations_
-static NTSTATUS APIENTRY KmdRenderKm(CONST HANDLE hContext, DXGKARG_RENDER* pRenderKmArgs)
-{
-    PAGED_CODE();
-    UNREFERENCED_PARAMETER(hContext);
-    UNREFERENCED_PARAMETER(pRenderKmArgs);
-    return STATUS_NOT_SUPPORTED;
-}
-
 NTSTATUS APIENTRY KmdRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER* p)
 {
     PAGED_CODE();
@@ -895,7 +903,8 @@ NTSTATUS APIENTRY KmdRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER* 
     return Valid ? STATUS_SUCCESS : STATUS_ILLEGAL_INSTRUCTION;
 }
 
-static bool PatchPresentAddress(const BC250_GPU& gpu, const DXGKARG_PRESENT& p, UINT index,
+template<class T>
+static bool PatchSurfaceAddress(const BC250_GPU& gpu, const T& p, UINT index,
                                 UINT offset, UINT bytes, ULONG* address, D3DDDI_PATCHLOCATIONLIST*& patch)
 {
     UINT words[2];
@@ -911,6 +920,136 @@ static bool PatchPresentAddress(const BC250_GPU& gpu, const DXGKARG_PRESENT& p, 
     patch->DriverId = bytes;
     ++patch;
     return true;
+}
+
+// RenderKm receives CDD kernel records, never the private UMD packet stream.
+// Restrict this first subset to linear, off-screen, 32-bit surfaces. Leave
+// SupportKernelModeCommandBuffer clear until the other required ROPs work.
+static const KMD_ALLOCATION* GdiSurface(const BC250_GPU& gpu, const DXGKARG_RENDER& p, UINT index, bool write)
+{
+    if (!p.pAllocationList || index >= p.AllocationListSize) return nullptr;
+    const auto& entry = p.pAllocationList[index];
+    const auto* a = static_cast<const KMD_ALLOCATION*>(entry.hDeviceSpecificAllocation);
+    UINT address[2];
+    if (!a || !ValidAllocation(a->Desc) || a->Desc.Format == D3DDDIFMT_UNKNOWN ||
+        (a->Desc.Flags & BC250_KMD_ALLOC_PRIMARY) || (write && !entry.WriteOperation) ||
+        !KmdPackets::Resolve(gpu, entry, 0, 4, true, address)) return nullptr;
+    return a;
+}
+
+static NTSTATUS TranslateGdi(const BC250_GPU& gpu, DXGKARG_RENDER& p, bool validateOnly)
+{
+    const auto* stream = static_cast<const UCHAR*>(p.pCommand);
+    auto* out = static_cast<ULONG*>(p.pDmaBuffer);
+    auto* patch = p.pPatchLocationListOut;
+    UINT words = p.DmaSize / 4, slots = p.PatchLocationListOutSize;
+    UINT rows = 0, rectBudget = 0xFFFF;
+    for (UINT pos = 0; pos < p.CommandLength; )
+    {
+        // Only the header and the selected payload need to fit. CDD can
+        // include variable-length clip data in the record's CommandSize.
+        const UINT header = FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command);
+        DXGK_RENDERKM_COMMAND cmd = {};
+        if (p.CommandLength - pos < header) return STATUS_INVALID_USER_BUFFER;
+        RtlCopyMemory(&cmd, stream + pos, header);
+        if (cmd.CommandSize < header || cmd.CommandSize > p.CommandLength - pos)
+            return STATUS_INVALID_USER_BUFFER;
+        const auto* payload = stream + pos + header;
+        pos += cmd.CommandSize;
+        if (cmd.OpCode == DXGK_GDIOP_ESCAPE) continue;
+        const bool fill = cmd.OpCode == DXGK_GDIOP_COLORFILL;
+        if (!fill && cmd.OpCode != DXGK_GDIOP_BITBLT) return STATUS_ILLEGAL_INSTRUCTION;
+        const SIZE_T size = fill ? sizeof(DXGK_GDIARG_COLORFILL) : sizeof(DXGK_GDIARG_BITBLT);
+        if (size > cmd.CommandSize - header) return STATUS_INVALID_USER_BUFFER;
+        RtlCopyMemory(&cmd.Command, payload, size);
+        const auto& cf = cmd.Command.ColorFill;
+        const auto& blt = cmd.Command.BitBlt;
+        if (fill ? cf.Rop != DXGK_GDIROPCF_PATCOPY : blt.Rop != DXGK_GDIROP_SRCCOPY)
+            return STATUS_ILLEGAL_INSTRUCTION;
+        const UINT dstIndex = fill ? cf.DstAllocationIndex : blt.DstAllocationIndex;
+        const auto* dst = GdiSurface(gpu, p, dstIndex, true);
+        const auto* src = fill ? nullptr : GdiSurface(gpu, p, blt.SrcAllocationIndex, false);
+        if (!dst || (!fill && (!src || src == dst || src->Desc.Format != dst->Desc.Format)))
+            return STATUS_INVALID_PARAMETER;
+        // Of the supported types, only CPU staging supplies pitch through BitBlt.
+        if (!fill && (((src->Desc.Flags & BC250_KMD_ALLOC_STAGING) && blt.SrcPitch != src->Desc.Pitch) ||
+                      ((dst->Desc.Flags & BC250_KMD_ALLOC_STAGING) && blt.DstPitch != dst->Desc.Pitch)))
+            return STATUS_INVALID_PARAMETER;
+
+        const RECT target = fill ? cf.DstRect : blt.DstRect;
+        if (!fill && ((LONGLONG)blt.SrcRect.right - blt.SrcRect.left != (LONGLONG)target.right - target.left ||
+                      (LONGLONG)blt.SrcRect.bottom - blt.SrcRect.top != (LONGLONG)target.bottom - target.top))
+            return STATUS_INVALID_PARAMETER;
+        const UINT count = fill ? cf.NumSubRects : blt.NumSubRects;
+        const RECT* clips = fill ? cf.pSubRects : blt.pSubRects;
+        const UINT rects = count ? count : 1;
+        if ((count && !clips) || rects > rectBudget) return STATUS_INVALID_PARAMETER;
+        rectBudget -= rects;
+        for (UINT i = 0; i < rects; ++i)
+        {
+            const RECT r = count ? clips[i] : target;
+            if (r.left < 0 || r.top < 0 || r.right <= r.left || r.bottom <= r.top ||
+                r.left < target.left || r.top < target.top || r.right > target.right || r.bottom > target.bottom ||
+                (UINT)r.right > dst->Desc.Width || (UINT)r.bottom > dst->Desc.Height ||
+                r.right - r.left > (LONG)(KMD_MAX_COPY / 4) || r.bottom - r.top > 0xFFFF)
+                return STATUS_INVALID_PARAMETER;
+            const UINT height = (UINT)(r.bottom - r.top);
+            const UINT bytes = (UINT)(r.right - r.left) * 4;
+            const LONGLONG x = fill ? 0 : (LONGLONG)blt.SrcRect.left + r.left - target.left;
+            const LONGLONG y = fill ? 0 : (LONGLONG)blt.SrcRect.top + r.top - target.top;
+            if (!fill && (x < 0 || y < 0 || x + bytes / 4 > src->Desc.Width || y + height > src->Desc.Height))
+                return STATUS_INVALID_PARAMETER;
+            // At most 65535 rectangles of 65535 rows. A single ordinal
+            // resumes across both clips and commands without truncation.
+            const UINT first = rows;
+            rows += height;
+            if (validateOnly || rows <= p.MultipassOffset) continue;
+            const UINT start = p.MultipassOffset > first ? p.MultipassOffset - first : 0;
+            for (UINT row = start; row < height; ++row)
+            {
+                if (words < (fill ? 5u : 7u) || slots < (fill ? 1u : 2u))
+                {
+                    p.pDmaBuffer = out;
+                    p.pPatchLocationListOut = patch;
+                    p.MultipassOffset = first + row;
+                    return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+                }
+                const UINT offset = ((UINT)r.top + row) * dst->Desc.Pitch + (UINT)r.left * 4;
+                const UINT used = fill ? EmitFill(out, 0, cf.Color, bytes) : EmitCopy(out, 0, 0, bytes);
+                if (!fill)
+                {
+                    const UINT from = ((UINT)y + row) * src->Desc.Pitch + (UINT)x * 4;
+                    if (!PatchSurfaceAddress(gpu, p, blt.SrcAllocationIndex, from, bytes, out + 3, patch))
+                        return STATUS_INVALID_PARAMETER;
+                }
+                if (!PatchSurfaceAddress(gpu, p, dstIndex, offset, bytes, out + (fill ? 1 : 5), patch))
+                    return STATUS_INVALID_PARAMETER;
+                out += used;
+                words -= used;
+                slots -= fill ? 1u : 2u;
+            }
+        }
+    }
+    if (p.MultipassOffset > rows) return STATUS_INVALID_PARAMETER;
+    if (validateOnly) return rows && (!out || !patch) ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+    p.pDmaBuffer = out;
+    p.pPatchLocationListOut = patch;
+    p.MultipassOffset = 0;
+    return STATUS_SUCCESS;
+}
+
+static DXGKDDI_RENDERKM KmdRenderKm;
+_Use_decl_annotations_
+static NTSTATUS APIENTRY KmdRenderKm(CONST HANDLE hContext, DXGKARG_RENDER* p)
+{
+    PAGED_CODE();
+    const auto* ctx = static_cast<const KMD_CONTEXT*>(hContext);
+    if (!ctx || ctx->NodeOrdinal || !p->pCommand || !p->CommandLength || p->CommandLength > KMD_DMA_BUFFER_SIZE ||
+        p->AllocationListSize > KMD_ALLOCLIST_SIZE) return STATUS_INVALID_PARAMETER;
+    const auto& gpu = *ctx->pDevice->pAdapter->Gpu();
+    // Check the entire kernel batch before publishing even the first pass.
+    const NTSTATUS status = TranslateGdi(gpu, *p, true);
+    return NT_SUCCESS(status) ? TranslateGdi(gpu, *p, false) : status;
 }
 
 NTSTATUS APIENTRY KmdPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT* p)
@@ -992,9 +1131,9 @@ NTSTATUS APIENTRY KmdPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT
                 const UINT dstOff = line * (pass ? gpu.ScanoutPitch() : dst->Desc.Pitch) + (UINT)d.left * 4;
                 const ULONGLONG address = pass ? gop + dstOff : 0;
                 const UINT used = fill ? EmitFill(out, address, p->Color, bytes) : EmitCopy(out, 0, address, bytes);
-                if (!fill && !PatchPresentAddress(gpu, *p, DXGK_PRESENT_SOURCE_INDEX, srcOff, bytes, out + 3, patch))
+                if (!fill && !PatchSurfaceAddress(gpu, *p, DXGK_PRESENT_SOURCE_INDEX, srcOff, bytes, out + 3, patch))
                     return STATUS_INVALID_PARAMETER;
-                if (!pass && !PatchPresentAddress(gpu, *p, DXGK_PRESENT_DESTINATION_INDEX, dstOff, bytes,
+                if (!pass && !PatchSurfaceAddress(gpu, *p, DXGK_PRESENT_DESTINATION_INDEX, dstOff, bytes,
                                                    out + (fill ? 1 : 5), patch)) return STATUS_INVALID_PARAMETER;
                 out += used;
             }

@@ -31,6 +31,9 @@ foreach ($file in 'BC250Kmd.inf', 'BC250Kmd.sys', 'BC250Kmd.cat', 'bc250umd.dll'
 }
 $inf = (Resolve-Path -LiteralPath $inf).Path
 Write-Warning 'BC250Kmd 5.7.9.391 froze the desktop on Windows build 26100. Even with automatic rollback, display recovery required a power cycle.'
+if (Select-String -LiteralPath $inf -Pattern '^\s*DriverVer\s*=\s*[^,]+,\s*5\.44\.33\.754\s*$' -Quiet) {
+    Write-Warning 'This package (5.44.33.754) failed with Code 43 on build 26100. The guard restored BC250Display in that trial.'
+}
 if (-not (Test-Path $Firmware)) { throw "$Firmware not found. Run scripts\get-firmware.ps1 first." }
 if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions -notmatch 'TESTSIGNING') {
     throw 'TESTSIGNING is off. Run scripts\install.ps1 -EnableTestSigning first.'
