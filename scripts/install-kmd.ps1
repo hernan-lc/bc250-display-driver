@@ -5,11 +5,9 @@
   The original version of this script deleted the BC250Display package before installing BC250Kmd.
   On hardware that left the machine with a black screen (BC250Kmd could not start, NOVGA blocked the
   Basic Display Adapter, and there was no fallback). See docs/BOOT-RECOVERY.md.
-  install-kmd-safe.ps1 keeps BC250Display, removes NOVGA, backs up the SYSTEM hive and arms a
-  one-shot boot guard that reverts automatically.
+  The installer checks the staged BC250Display fallback, backs up the SYSTEM hive and arms a
+  live and first-boot guard. Use -WhatIf to check prerequisites without changing the system.
 #>
-param(
-  [string]$PackageDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'out\Release\kmd'),
-  [string]$Firmware   = (Join-Path (Split-Path -Parent $PSScriptRoot) 'firmware\cyan_skillfish2_sdma.bin')
-)
-& (Join-Path $PSScriptRoot 'install-kmd-safe.ps1') -PackageDir $PackageDir -Firmware $Firmware
+[CmdletBinding(SupportsShouldProcess)]
+param([string]$PackageDir, [string]$Firmware)
+& (Join-Path $PSScriptRoot 'install-kmd-safe.ps1') @PSBoundParameters

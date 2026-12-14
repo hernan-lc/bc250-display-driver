@@ -1,76 +1,62 @@
 <#
 .SYNOPSIS
-  Boot guard used by install-kmd-safe.ps1. Runs once, ~90 s after a reboot.
-
-.DESCRIPTION
-  If the experimental BC250Kmd adapter failed to produce a display (DxgKrnl
-  event 549 / device problem / black-screen live dump), it disables BC250Kmd,
-  re-enables BC250Display, removes NOVGA and reboots. Otherwise it does nothing
-  and removes itself. This turns a "black screen, pull the power cable"
-  incident into an automatic one-shot recovery.
+  Check the experimental driver after a live switch and at the next startup.
+  Only the original adapter and attempted package may be rolled back. Recovery
+  never changes boot options or forces a restart. Errors leave the guard armed.
 #>
-$ErrorActionPreference = 'Continue'
-
-Start-Sleep -Seconds 90
-
-$failed = $false
-$reasons = @()
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'display-driver.ps1')
+$state = Import-Clixml -LiteralPath "$PSScriptRoot\guard.xml"
+$log = Join-Path $PSScriptRoot 'guard.log'
 
 try {
-    $ev = Get-WinEvent -FilterHashtable @{
-        LogName   = 'Microsoft-Windows-DxgKrnl-Admin'
-        Id        = 549
-        StartTime = (Get-Date).AddMinutes(-10)
-    } -ErrorAction SilentlyContinue
-    if ($ev) {
-        $failed = $true
-        $reasons += "DxgKrnl event 549 x$($ev.Count)"
+    Start-Sleep -Seconds 90
+    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+    $live = $boot -le $state.Armed
+    $since = if ($live) { $state.Armed } else { $boot }
+    $adapter = Get-Bc250Adapter
+    if ($adapter.InstanceId -ne $state.InstanceId) {
+        throw 'The guarded adapter is no longer present.'
     }
-}
-catch { }
 
-try {
-    $bad = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
-           Where-Object { $_.Status -ne 'OK' -and $_.FriendlyName -match 'BC250|AMD' }
-    if ($bad) {
-        $failed = $true
-        $reasons += ('Display device problem: ' + ($bad.FriendlyName -join ', '))
+    if ($adapter.Service -eq 'BC250Kmd' -and $adapter.Inf -match '^oem\d+\.inf$' -and
+        (Get-Bc250InfHash "$env:SystemRoot\INF\$($adapter.Inf)") -eq $state.KmdHash) {
+        # CM_PROB_NEED_RESTART is expected for a deferred live switch.
+        if ($live -and $adapter.Problem -eq 14) { return }
+        $reason = $null
+        if (-not $adapter.Started) {
+            $reason = "BC250Kmd did not start (PnP problem $($adapter.Problem))"
+        } else {
+            # A started devnode alone does not mean that a mode set succeeded.
+            $video = Get-CimInstance Win32_VideoController | Where-Object PNPDeviceID -EQ $state.InstanceId
+            if (-not $video.CurrentHorizontalResolution -or -not $video.CurrentVerticalResolution) {
+                $reason = 'No active display mode on the BC-250'
+            }
+            $events = Get-WinEvent -FilterHashtable @{
+                LogName = 'Microsoft-Windows-DxgKrnl-Admin'
+                Id = 549
+                StartTime = $since
+            } -ErrorAction SilentlyContinue
+            if ($events | Where-Object { $_.ToXml() -match 'BC250Kmd|VEN_1002&amp;DEV_(13FE|143F)' }) {
+                $reason = 'DxgKrnl event 549 on the BC-250'
+            }
+        }
+        if ($reason) {
+            if ((Get-Bc250Fallback).Inf -ne $state.FallbackInf) {
+                throw 'The staged display-only driver has changed since the guard was armed.'
+            }
+            Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) $reason. Rebinding $($state.FallbackInf)."
+            & "$PSScriptRoot\restore-display.ps1" *>&1 | Out-File -FilePath $log -Append -Encoding Default
+            $live = $false
+        }
     }
-}
-catch { }
 
-# A black-screen live dump written in the last 10 minutes is conclusive.
-try {
-    $dumps = Get-ChildItem "$env:SystemRoot\LiveKernelReports\WATCHDOG\WATCHDOG-*.dmp" -ErrorAction SilentlyContinue |
-             Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-10) }
-    if ($dumps) {
-        $failed = $true
-        $reasons += ('Live dump: ' + ($dumps.Name -join ', '))
+    # A successful live switch still needs a first-boot check. If the hardware
+    # was subsequently rebound to a different package, leave that choice alone.
+    if (-not $live) {
+        Unregister-ScheduledTask -TaskName 'BC250-DisplayGuard' -Confirm:$false
     }
+} catch {
+    Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) $_"
+    throw
 }
-catch { }
-
-if (-not $failed) {
-    Write-EventLog -LogName Application -Source 'BC250' -EntryType Information -EventId 100 `
-        -Message 'BC250 display guard: display OK, no revert needed.' -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName 'BC250-DisplayGuard' -Confirm:$false -ErrorAction SilentlyContinue
-    return
-}
-
-$msg = 'BC250 display guard reverting KMD: ' + ($reasons -join '; ')
-Write-EventLog -LogName Application -Source 'BC250' -EntryType Warning -EventId 101 `
-    -Message $msg -ErrorAction SilentlyContinue
-
-$base = 'HKLM:\SYSTEM\CurrentControlSet'
-Set-ItemProperty "$base\Services\BC250Kmd" -Name Start -Value 4 -Type DWord -ErrorAction SilentlyContinue
-Set-ItemProperty "$base\Services\BC250Display" -Name Start -Value 3 -Type DWord -ErrorAction SilentlyContinue
-
-$opts = (Get-ItemProperty "$base\Control" -Name SystemStartOptions -ErrorAction SilentlyContinue).SystemStartOptions
-if ($opts -and $opts -match 'NOVGA') {
-    $new = ($opts -replace '(?i)NOVGA', '' -replace '\s+', ' ').Trim()
-    Set-ItemProperty "$base\Control" -Name SystemStartOptions -Value $new -Type String -ErrorAction SilentlyContinue
-}
-bcdedit.exe /deletevalue `{current`} novga 2>$null | Out-Null
-
-Unregister-ScheduledTask -TaskName 'BC250-DisplayGuard' -Confirm:$false -ErrorAction SilentlyContinue
-Restart-Computer -Force

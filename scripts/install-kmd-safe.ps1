@@ -1,38 +1,54 @@
 <#
 .SYNOPSIS
-  Safe variant of install-kmd.ps1: installs BC250Kmd but keeps a way back.
+  Experimental BC250Kmd installation with a verified display-only fallback.
 
 .DESCRIPTION
-  Differences vs. install-kmd.ps1:
-    - Backs up the SYSTEM hive and creates a system restore point.
-    - Does NOT delete the BC250Display driver package (it stays as fallback).
-    - Removes NOVGA from the BCD so the Microsoft Basic Display Adapter can
-      take over if the new driver cannot set a display mode.
-    - Registers a ONE-SHOT boot guard (guard-display.ps1) that reverts the
-      driver automatically if DxgKrnl fails again after the reboot.
-
-  If the guard itself fails, boot to WinRE and run recover-boot.ps1.
+  Requires BC250Display to be running. Backs up SYSTEM, attempts a restore
+  point and registers a live and first-boot check before switching drivers.
+  Neither this script nor its guard changes boot settings or restarts Windows.
+  The guard cannot recover from a kernel hang or a failed boot.
 #>
-param(
-    [string]$PackageDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'out\Release\kmd'),
-    [string]$Firmware   = (Join-Path (Split-Path -Parent $PSScriptRoot) 'firmware\cyan_skillfish2_sdma.bin')
-)
+[CmdletBinding(SupportsShouldProcess)]
+param([string]$PackageDir, [string]$Firmware)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'display-driver.ps1')
+$root = Split-Path -Parent $PSScriptRoot
+if (-not $PackageDir) { $PackageDir = Join-Path $root 'out\Release\kmd' }
+if (-not $Firmware) { $Firmware = Join-Path $root 'firmware\cyan_skillfish2_sdma.bin' }
 
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $admin) { throw 'Run this script as Administrator.' }
+# Check the actual binding and signed package before modifying anything.
+$adapter = Get-Bc250Adapter
+$fallback = Get-Bc250Fallback
+if ($adapter.Service -ne 'BC250Display' -or -not $adapter.Started -or $adapter.Inf -ne $fallback.Inf) {
+    throw 'BC250Display must be running first. Use scripts\restore-display.ps1 to rebind the staged fallback.'
+}
 
 $inf = Join-Path $PackageDir 'BC250Kmd.inf'
-if (-not (Test-Path $inf)) { throw "$inf not found. Build first with scripts\build.ps1" }
+foreach ($file in 'BC250Kmd.inf', 'BC250Kmd.sys', 'BC250Kmd.cat', 'bc250umd.dll') {
+    if (-not (Test-Path -LiteralPath (Join-Path $PackageDir $file) -PathType Leaf)) {
+        throw "$file not found. Build first with scripts\build.ps1"
+    }
+}
+$inf = (Resolve-Path -LiteralPath $inf).Path
 if (-not (Test-Path $Firmware)) { throw "$Firmware not found. Run scripts\get-firmware.ps1 first." }
 if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions -notmatch 'TESTSIGNING') {
     throw 'TESTSIGNING is off. Run scripts\install.ps1 -EnableTestSigning first.'
+}
+if (-not $PSCmdlet.ShouldProcess($adapter.InstanceId, "Install experimental BC250Kmd using $inf with fallback $($fallback.Inf)")) {
+    return
+}
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $admin) { throw 'Run this script as Administrator.' }
+if ((Get-ScheduledTask -TaskName 'BC250-DisplayGuard' -ErrorAction SilentlyContinue).State -eq 'Running') {
+    throw 'The previous display guard is still running.'
 }
 
 # 1. Backup + restore point
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $hive = "$env:SystemRoot\System32\config\SYSTEM"
-Copy-Item $hive "$hive.bc250-$stamp.bak" -Force
+# the live hive file is locked: export it with reg save
+reg.exe save HKLM\SYSTEM "$hive.bc250-$stamp.bak" /y | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "reg save HKLM\SYSTEM failed ($LASTEXITCODE)" }
 Write-Host "SYSTEM hive backed up to $hive.bc250-$stamp.bak"
 try {
     Checkpoint-Computer -Description "Before BC250Kmd ($stamp)" -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop | Out-Null
@@ -40,52 +56,67 @@ try {
 }
 catch { Write-Warning "Could not create restore point: $_" }
 
-# 2. Make the Basic Display Adapter available as the last-resort fallback
-bcdedit.exe /deletevalue `{current`} novga 2>$null | Out-Null
-$opts = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions
-if ($opts -match 'NOVGA') {
-    $new = ($opts -replace '(?i)NOVGA', '' -replace '\s+', ' ').Trim()
-    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions -Value $new -Type String
-    Write-Host "SystemStartOptions: NOVGA removed"
-}
-
-# 3. Firmware + certificate (same as install-kmd.ps1)
+# 2. Firmware and package-specific test certificate
 $fwDir = Join-Path $env:SystemRoot 'System32\drivers\bc250'
 New-Item -ItemType Directory -Force $fwDir | Out-Null
-Copy-Item $Firmware $fwDir -Force
+Copy-Item -LiteralPath $Firmware -Destination "$fwDir\cyan_skillfish2_sdma.bin" -Force
 foreach ($n in 'rlc', 'pfp', 'me', 'ce', 'mec') {
     $cp = Join-Path (Split-Path $Firmware) "cyan_skillfish2_$n.bin"
     if (Test-Path $cp) { Copy-Item $cp $fwDir -Force }
 }
-$cer = Get-ChildItem $PackageDir -Filter '*.cer' | Select-Object -First 1
-if ($cer) {
-    certutil.exe -addstore -f Root $cer.FullName | Out-Null
-    certutil.exe -addstore -f TrustedPublisher $cer.FullName | Out-Null
+$cer = Join-Path $PackageDir 'BC250Display.cer'
+if (Test-Path -LiteralPath $cer) {
+    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path -LiteralPath $cer).Path)
+    foreach ($file in 'BC250Kmd.sys', 'BC250Kmd.cat') {
+        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $PackageDir $file)
+        if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "$file signer does not match $cer." }
+    }
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        certutil.exe -addstore -f $store $cer | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Failed to import $cer into $store." }
+    }
 }
 
-# 4. Install the driver. NOTE: we deliberately keep BC250Display installed.
-pnputil.exe /add-driver $inf /install
-if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { throw "pnputil failed ($LASTEXITCODE)" }
+# 3. Add the package to the driver store (BC250Display stays there as the fallback)
+pnputil.exe /add-driver $inf
+if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010 -and $LASTEXITCODE -ne 259) { throw "pnputil failed ($LASTEXITCODE)" }
 
-# 5. One-shot boot guard: revert automatically if the adapter fails again
-$guard = Join-Path $PSScriptRoot 'guard-display.ps1'
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+# 4. SYSTEM must never run code from a user-writable source checkout.
+$guardDir = Join-Path ([Environment]::SystemDirectory) 'BC250Guard'
+New-Item -ItemType Directory -Path $guardDir -Force | Out-Null
+foreach ($file in 'display-driver.ps1', 'restore-display.ps1', 'guard-display.ps1') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $guardDir -Force
+}
+[pscustomobject]@{
+    InstanceId = $adapter.InstanceId
+    FallbackInf = $fallback.Inf
+    KmdHash = Get-Bc250InfHash $inf
+    Armed = Get-Date
+} | Export-Clixml -LiteralPath "$guardDir\guard.xml"
+$guard = Join-Path $guardDir 'guard-display.ps1'
+$shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$action = New-ScheduledTaskAction -Execute $shell `
     -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$guard`""
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
-Unregister-ScheduledTask -TaskName 'BC250-DisplayGuard' -Confirm:$false -ErrorAction SilentlyContinue
-Register-ScheduledTask -TaskName 'BC250-DisplayGuard' -Action $action -Trigger $trigger `
+Register-ScheduledTask -TaskName 'BC250-DisplayGuard' -Force -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings -Description 'Auto-revert BC250Kmd if display fails after install' | Out-Null
-Write-Host 'Boot guard registered (one shot).'
+Start-ScheduledTask -TaskName 'BC250-DisplayGuard'
+Write-Host "Live and first-boot checks armed in $guardDir."
 
-Write-Host @'
-
-BC250Kmd installed safely. Reboot now.
-
-If the screen stays black for more than ~90 s, the guard should disable the
-driver and reboot automatically. If it does not, boot to WinRE and run:
-
-  powershell -ExecutionPolicy Bypass -File C:\src\bc250\scripts\recover-boot.ps1
-
-'@
+# 5. Bind the GPU to BC250Kmd explicitly. BC250Display ranks better (FeatureScore F8 vs FA), so a
+#    plain "pnputil /install" keeps it; UpdateDriverForPlugAndPlayDevices(INSTALLFLAG_FORCE) installs
+#    from this INF only, without deleting the fallback package.
+#    The INF sets StartType=3. Never enable a stale KMD image before installing its replacement.
+$reboot = [BC250.DeviceSetup]::Bind($adapter.HardwareId, $inf)
+if ($reboot) {
+    Write-Warning 'Windows requested a restart to finish the switch. No restart was initiated.'
+} else {
+    $bound = Get-Bc250Adapter
+    if ($bound.InstanceId -ne $adapter.InstanceId -or $bound.Service -ne 'BC250Kmd' -or -not $bound.Started -or
+        $bound.Inf -notmatch '^oem\d+\.inf$' -or (Get-Bc250InfHash "$env:SystemRoot\INF\$($bound.Inf)") -ne (Get-Bc250InfHash $inf)) {
+        throw "BC250Kmd did not start (PnP problem $($bound.Problem)). The display guard remains armed."
+    }
+    Write-Host 'BC250Kmd started. Verify the display before testing GPU commands.'
+}
