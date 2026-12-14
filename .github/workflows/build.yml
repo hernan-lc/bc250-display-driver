@@ -13,6 +13,8 @@ on:
       - 'Directory.Build.*'
       - 'packages.config'
       - 'scripts/build.ps1'
+      - 'scripts/test.ps1'
+      - 'tests/**'
       - 'tools/bc250ctl/**'
       - 'umd/**'
       - '.github/workflows/build.yml'
@@ -24,6 +26,8 @@ on:
       - 'Directory.Build.*'
       - 'packages.config'
       - 'scripts/build.ps1'
+      - 'scripts/test.ps1'
+      - 'tests/**'
       - 'tools/bc250ctl/**'
       - 'umd/**'
   workflow_dispatch:

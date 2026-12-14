@@ -214,6 +214,9 @@ private:
     BC250_GPU m_Gpu;
 
 public:
+#ifdef BC250_KMD
+    volatile LONG KmdQueryMask[2] = {};
+#endif
     BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceObject);
     ~BASIC_DISPLAY_DRIVER();
 

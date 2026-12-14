@@ -248,6 +248,7 @@ void BC250_GPU::Stop()
 {
     PAGED_CODE();
     ExAcquireFastMutex(&m_Lock);
+    m_KmdMode = FALSE;
     if (m_SdmaReady) SdmaHalt();
     if (m_IhReady) IhDisable();
     if (m_TestPage)
@@ -978,7 +979,8 @@ NTSTATUS BC250_GPU::Escape(VOID* pData, UINT Size)
                                (Cmd == BC250_CMD_SMU_MSG && SmuMsgIsReadOnly(e->u.Smu.Message)));
     bc_i32 R = BC250_OK;
 
-    if (NeedsDev && !m_DeveloperMode) R = BC250_E_DENIED;
+    // Private bring-up commands must never reset or submit to rings owned by VidSch.
+    if (NeedsDev && (!m_DeveloperMode || m_KmdMode)) R = BC250_E_DENIED;
     else if (!m_Mmio && Cmd != BC250_CMD_GET_INFO) R = BC250_E_NOHW;
     else switch (Cmd)
     {
@@ -1110,14 +1112,18 @@ ULONGLONG BC250_GPU::ScanoutMc() const
 {
     PAGED_CODE();
     if ((ULONGLONG)m_FbPhys.QuadPart < m_BarVram.PhysAddr) return 0;
-    return m_FbStart + ((ULONGLONG)m_FbPhys.QuadPart - m_BarVram.PhysAddr);
+    const ULONGLONG offset = (ULONGLONG)m_FbPhys.QuadPart - m_BarVram.PhysAddr;
+    // Exclude scratch, PSP staging and the OS-managed VRAM segment.
+    if (!m_FbSize || offset >= BC250_SCRATCH_OFFSET || m_FbSize > BC250_SCRATCH_OFFSET - offset ||
+        offset + m_FbSize > m_BarVram.Length) return 0;
+    return m_FbStart + offset;
 }
 
 NTSTATUS BC250_GPU::KmdBringUp()
 {
     PAGED_CODE();
     m_KmdStep = 1;
-    if (!m_Mmio) return STATUS_DEVICE_NOT_READY;
+    if (!m_Mmio || !m_Msi || !ScanoutMc() || !VramSegmentSize()) return STATUS_DEVICE_NOT_READY;
     m_KmdStep = 2;
     NTSTATUS St = LoadFirmwareFile(L"cyan_skillfish2_sdma.bin", BC250_FW_SDMA0);   // file I/O at PASSIVE, outside the lock
     if (!NT_SUCCESS(St)) return St;
@@ -1138,7 +1144,6 @@ NTSTATUS BC250_GPU::KmdBringUp()
         Rmw(BC250_CP_INT_CNTL_RING0, 0, BC250_CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK);   // EOP interrupts
     if (NT_SUCCESS(St)) { ScrWrite(BC250_SCR_FENCE, 0); ScrWrite(BC250_SCR_CP_FENCE, 0); HdpFlush(); m_KmdMode = TRUE; }
     ExReleaseFastMutex(&m_Lock);
-    if (NT_SUCCESS(St) && !VramSegmentSize()) St = STATUS_INSUFFICIENT_RESOURCES;
     return St;
 }
 
@@ -1157,12 +1162,16 @@ NTSTATUS BC250_GPU::KmdRestart()
 BOOLEAN BC250_GPU::KmdWaitIdle(ULONG TimeoutUs)
 {
     PAGED_CODE();
-    for (ULONG i = 0; i < TimeoutUs; ++i)
+    const ULONGLONG deadline = KeQueryInterruptTime() + TimeoutUs * 10ull;
+    LARGE_INTEGER delay;
+    delay.QuadPart = -10000; // one millisecond, relative
+    for (ULONG i = 0; KeQueryInterruptTime() < deadline; ++i)
     {
         if (Rreg(BC250_SDMA0_GFX_RB_RPTR) == Rreg(BC250_SDMA0_GFX_RB_WPTR) &&
             (Rreg(BC250_SDMA0_STATUS_REG) & BC250_SDMA0_STATUS_REG__IDLE_MASK))
             return TRUE;
-        KeStallExecutionProcessor(1);
+        if (i < 50) KeStallExecutionProcessor(1);
+        else KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
     return FALSE;
 }

@@ -86,6 +86,9 @@ public:
     ULONGLONG ApertureBase() const    { return m_GartStart + BC250_GART_RESERVED; }
     ULONGLONG ApertureSize() const    { return BC250_GART_SIZE - BC250_GART_RESERVED; }
     ULONGLONG ScanoutMc() const;
+    ULONG     DeviceId() const        { return m_DeviceId; }
+    ULONG     ScanoutWidth() const    { return m_FbWidth; }
+    ULONG     ScanoutHeight() const   { return m_FbHeight; }
     ULONG     ScanoutPitch() const    { return m_FbPitch; }
     VOID      GartMapPages(ULONGLONG GpuAddr, _In_reads_(Count) const PFN_NUMBER* Pfns, SIZE_T Count);  // <= DISPATCH
     VOID      GartUnmapPages(ULONGLONG GpuAddr, SIZE_T Count);                                         // <= DISPATCH

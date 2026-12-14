@@ -38,12 +38,16 @@ if (-not $vs) {
 $msbuild = Join-Path $vs 'MSBuild\Current\Bin\amd64\MSBuild.exe'
 if (-not (Test-Path $msbuild)) { throw "$msbuild not found" }
 
-& $msbuild BC250Display.sln /m /p:Configuration=$Configuration /p:Platform=x64 /p:SignMode=TestSign
+# A single worker also works in restricted environments without MSBuild IPC.
+# The packaging pass below signs the binaries and the final catalogs together.
+& $msbuild BC250Display.sln /m:1 /nr:false /p:Configuration=$Configuration /p:Platform=x64 /p:SignMode=Off
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
+& (Join-Path $PSScriptRoot 'test.ps1')
+
 # 4) Installable packages: out\<Config>\ (BC250Display, default) and out\<Config>\kmd\ (BC250Kmd, experimental)
-$out = Join-Path $root "out\$Configuration"
-if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+$destination = Join-Path $root "out\$Configuration"
+$out = "$destination-staging-$([guid]::NewGuid().ToString('N').Substring(0,8))"
 New-Item -ItemType Directory -Force $out, (Join-Path $out 'kmd') | Out-Null
 $bin = "x64\$Configuration"
 Get-ChildItem $bin -Filter 'bc250*.exe' -ErrorAction SilentlyContinue | Copy-Item -Destination $out -Force
@@ -59,9 +63,7 @@ $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=BC250Displa
           -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(5)
 function New-DriverPackage([string]$Name, [string]$SysDir, [string]$InfName, [string]$Dest) {
   Copy-Item "$SysDir\$Name.sys", "$SysDir\$Name.pdb" $Dest -Force
-  $infSrc = Get-ChildItem -Recurse $SysDir -Filter $InfName | Select-Object -First 1
-  if (-not $infSrc) { $infSrc = Get-Item (Join-Path $root "package\$InfName") }
-  Copy-Item $infSrc.FullName (Join-Path $Dest "$Name.inf") -Force
+  Copy-Item -LiteralPath (Join-Path $SysDir $InfName) -Destination (Join-Path $Dest "$Name.inf")
   if ($Name -eq 'BC250Kmd') { Copy-Item (Join-Path $bin 'bc250umd.dll') $Dest -Force }   # UMD stub, listed in the catalog
   & $signtool sign /fd sha256 /sha1 $cert.Thumbprint /s My "$Dest\$Name.sys"
   if ($LASTEXITCODE -ne 0) { throw "signtool ($Name.sys) failed" }
@@ -76,8 +78,16 @@ try {
   New-DriverPackage 'BC250Display' $bin 'bc250display.inf' $out
   New-DriverPackage 'BC250Kmd' "$bin\kmd" 'bc250kmd.inf' (Join-Path $out 'kmd')
 } finally {
-  Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -Force
 }
 
+# Publish only complete packages. Keep the previous pair available for recovery.
+if (Test-Path -LiteralPath $destination) {
+  $backup = "$Configuration-previous-$(Get-Date -Format yyyyMMdd-HHmmss)"
+  Rename-Item -LiteralPath $destination -NewName $backup
+  Write-Host "Saved previous packages in out\$backup"
+}
+Rename-Item -LiteralPath $out -NewName $Configuration
+$out = $destination
 Write-Host "Packages ready in $out (BC250Display) and $out\kmd (BC250Kmd, experimental)" -ForegroundColor Green
 Get-ChildItem $out -Recurse -File | Format-Table @{n='File';e={$_.FullName.Substring($out.Length+1)}}, Length

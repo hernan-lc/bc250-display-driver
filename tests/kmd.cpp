@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+// Exercise actual callbacks in a user process using the board's recorded memory map.
+#include "../src/bdd.hxx"
+
+static int outstanding;
+static void* Allocate(SIZE_T bytes) { ++outstanding; return calloc(1, bytes); }
+static void Release(void* p) { --outstanding; free(p); }
+#define ExAllocatePool2(flags, size, tag) Allocate(size)
+#define ExFreePoolWithTag(p, tag) Release(p)
+// Discard driver registration. Replace kernel-only mappings with two test pages.
+#define DxgkInitialize(driver, path, table) ((void)(driver), (void)(path), (void)(table), STATUS_SUCCESS)
+#define ProbeForRead(address, size, alignment) ((void)0)
+static UCHAR testVram[2 * PAGE_SIZE], systemPages[2 * PAGE_SIZE];
+#undef MmGetSystemAddressForMdlSafe
+#define MmGetSystemAddressForMdlSafe(mdl, flags) systemPages
+#define MmMapIoSpaceEx(pa, size, flags) (testVram + ((pa).QuadPart - 0xC8000000ll))
+#define MmUnmapIoSpace(ptr, size) ((void)0)
+#include "../src/kmd/bc250_kmd.cxx"
+#pragma code_seg()
+
+#define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
+
+void Bc250Trace(DEVICE_OBJECT*, PCWSTR, ULONG) {}
+NTSTATUS BddDdiStartDevice(VOID*, DXGK_START_INFO*, DXGKRNL_INTERFACE*, ULONG*, ULONG*) { return STATUS_SUCCESS; }
+NTSTATUS BddDdiStopDevice(VOID*) { return STATUS_SUCCESS; }
+NTSTATUS BC250_GPU::KmdBringUp() { return STATUS_SUCCESS; }
+void BC250_GPU::KmdHalt() {}
+NTSTATUS BC250_GPU::KmdRestart() { return STATUS_SUCCESS; }
+BOOLEAN BC250_GPU::KmdWaitIdle(ULONG) { return TRUE; }
+void BC250_GPU::GartMapPages(ULONGLONG, const PFN_NUMBER*, SIZE_T) {}
+void BC250_GPU::GartUnmapPages(ULONGLONG, SIZE_T) {}
+NTSTATUS APIENTRY BddDdiQueryAdapterInfo(HANDLE, const DXGKARG_QUERYADAPTERINFO*) { return STATUS_NOT_SUPPORTED; }
+BDD_HWBLT::BDD_HWBLT() {}
+BDD_HWBLT::~BDD_HWBLT() {}
+BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(DEVICE_OBJECT*) : m_pPhysicalDevice(), m_CurrentModes()
+{
+    m_CurrentModes[0].Flags.FrameBufferIsActive = TRUE;
+}
+BASIC_DISPLAY_DRIVER::~BASIC_DISPLAY_DRIVER() {}
+BC250_GPU::BC250_GPU()
+{
+    RtlZeroMemory(this, sizeof(*this));
+    m_DeviceId = 0x13FE;
+    m_BarVram.PhysAddr = 0xC0000000;
+    m_FbStart = 0xF400000000ull;
+    m_FbWidth = 1920;
+    m_FbHeight = 1080;
+    m_FbPitch = 7680;
+    m_CpReady = TRUE;
+}
+ULONGLONG BC250_GPU::VramSegmentSize() const { return 128ull << 20; }
+ULONGLONG BC250_GPU::ScanoutMc() const { return m_FbStart; }
+static UINT lastNode, lastSize, lastFence;
+void BC250_GPU::KmdSubmit(ULONGLONG, ULONG size, ULONG fence) { lastNode = 0; lastSize = size; lastFence = fence; }
+void BC250_GPU::KmdSubmitCp(ULONGLONG, ULONG size, ULONG fence) { lastNode = 1; lastSize = size; lastFence = fence; }
+
+template<class T, class D> static int TestSegments(BASIC_DISPLAY_DRIVER& adapter, DXGK_QUERYADAPTERINFOTYPE type)
+{
+    DXGKARG_QUERYADAPTERINFO q = {};
+    T out = {};
+    q.Type = type;
+    q.pOutputData = &out;
+    q.OutputDataSize = sizeof(out);
+    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && out.NbSegment == 2);
+    D descriptors[2] = {};
+    out.pSegmentDescriptor = descriptors;
+    out.NbSegment = 1;
+    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_BUFFER_TOO_SMALL && !descriptors[0].Size);
+    out.NbSegment = 2;
+    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS);
+    CHECK(descriptors[0].Flags.CpuVisible && descriptors[0].BaseAddress.QuadPart == 0xF408000000ll);
+    CHECK(descriptors[0].CpuTranslatedAddress.QuadPart == 0xC8000000ll && descriptors[0].Size == 128u << 20);
+    CHECK(descriptors[1].Flags.Aperture && descriptors[1].BaseAddress.QuadPart == 1 << 20);
+    CHECK(descriptors[1].Size == 255u << 20 && out.PagingBufferSegmentId == 2);
+    return 0;
+}
+
+int main()
+{
+    BASIC_DISPLAY_DRIVER adapter(NULL);
+    MDL mdl = {};
+    mdl.ByteCount = PAGE_SIZE;
+    testVram[PAGE_SIZE] = 0xBB;
+    auto* gpu = adapter.Gpu();
+    CHECK(CpuTransferMdl(gpu, gpu->VramSegmentMc(), &mdl, 0, PAGE_SIZE, PAGE_SIZE, TRUE) == STATUS_SUCCESS);
+    CHECK(systemPages[0] == 0xBB && systemPages[PAGE_SIZE] == 0);
+    CHECK(CpuTransferMdl(gpu, gpu->VramSegmentMc(), &mdl, 1, 0, PAGE_SIZE, FALSE) == STATUS_INVALID_PARAMETER);
+    CHECK(CpuTransferMdl(gpu, gpu->VramSegmentMc() - PAGE_SIZE, &mdl, 0, 0, PAGE_SIZE, FALSE) == STATUS_INVALID_PARAMETER);
+    DXGKARG_QUERYADAPTERINFO q = {};
+    q.Type = DXGKQAITYPE_64BITONLYCAPS;
+    UINT reply[] = { 0xFFFFFFFF, 0xAA55AA55 };
+    q.pOutputData = reply;
+    q.OutputDataSize = 3;
+    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_BUFFER_TOO_SMALL && reply[0] == 0xFFFFFFFF);
+    q.OutputDataSize = 4;
+    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && reply[0] == 1 && reply[1] == 0xAA55AA55);
+    DXGK_DRIVERCAPS caps;
+    memset(&caps, 0xCC, sizeof(caps));
+    q.Type = DXGKQAITYPE_DRIVERCAPS;
+    q.pOutputData = &caps;
+    q.OutputDataSize = 544; // observed on Windows 11 build 26100
+    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && caps.SchedulingCaps.MultiEngineAware);
+    CHECK(caps.GpuEngineTopology.NbAsymetricProcessingNodes == 2 && caps.WDDMVersion == DXGKDDI_WDDMv1);
+    CHECK(((UCHAR*)&caps)[544] == 0xCC);
+    CHECK(adapter.KmdQueryMask[0] == 2 && adapter.KmdQueryMask[1] == 0x8000);
+    int line = TestSegments<DXGK_QUERYSEGMENTOUT, DXGK_SEGMENTDESCRIPTOR>(adapter, DXGKQAITYPE_QUERYSEGMENT);
+    if (line) return line;
+    line = TestSegments<DXGK_QUERYSEGMENTOUT3, DXGK_SEGMENTDESCRIPTOR3>(adapter, DXGKQAITYPE_QUERYSEGMENT3);
+    if (line) return line;
+
+    KMD_DEVICE device = { &adapter, NULL };
+    DXGKARG_CREATECONTEXT create = {};
+    create.NodeOrdinal = 2;
+    CHECK(KmdCreateContext(&device, &create) == STATUS_INVALID_PARAMETER);
+    create.NodeOrdinal = 1;
+    create.ContextInfo.PagingCompanionNodeId = 0x1234;
+    CHECK(KmdCreateContext(&device, &create) == STATUS_SUCCESS && create.ContextInfo.PagingCompanionNodeId == 0x1234);
+    DXGKARG_SUBMITCOMMAND submit = {};
+    submit.hContext = create.hContext;
+    submit.DmaBufferSegmentId = 2;
+    submit.DmaBufferPhysicalAddress.QuadPart = 0x100000;
+    submit.DmaBufferSize = submit.DmaBufferSubmissionEndOffset = 32;
+    submit.SubmissionFenceId = 8;
+    CHECK(KmdSubmitCommand(&adapter, &submit) == STATUS_SUCCESS && lastNode == 1 && lastSize == 8 && lastFence == 8);
+    submit.Flags.NullRendering = 1;
+    CHECK(KmdSubmitCommand(&adapter, &submit) == STATUS_SUCCESS && lastSize == 0);
+    KmdDestroyContext(create.hContext);
+
+    BC250_KMD_ALLOC_DESC desc[2] = {};
+    CHECK(!DescribeSurface(desc, MAXULONG, 1, D3DDDIFMT_X8R8G8B8, 0));
+    CHECK(DescribeSurface(desc, 1920, 1080, D3DDDIFMT_X8R8G8B8, BC250_KMD_ALLOC_SHADOW));
+    DXGK_ALLOCATIONINFO info[2] = {};
+    for (int i = 0; i < 2; ++i)
+    {
+        info[i].pPrivateDriverData = desc + i;
+        info[i].PrivateDriverDataSize = sizeof(*desc);
+    }
+    DXGKARG_CREATEALLOCATION batch = {};
+    batch.NumAllocations = 2;
+    batch.pAllocationInfo = info;
+    CHECK(KmdCreateAllocation(&adapter, &batch) == STATUS_INVALID_PARAMETER && !info[0].hAllocation && !outstanding);
+    CHECK(DescribeSurface(desc + 1, 1920, 1080, D3DDDIFMT_X8R8G8B8, BC250_KMD_ALLOC_PRIMARY));
+    CHECK(KmdCreateAllocation(&adapter, &batch) == STATUS_SUCCESS && outstanding == 2);
+
+    KMD_CONTEXT context = { &device, 0 };
+    DXGK_ALLOCATIONLIST list[DXGK_PRESENT_MAX_INDEX + 1] = {};
+    auto& src = list[DXGK_PRESENT_SOURCE_INDEX];
+    auto& dst = list[DXGK_PRESENT_DESTINATION_INDEX];
+    src.hDeviceSpecificAllocation = info[0].hAllocation;
+    src.SegmentId = 2;
+    src.PhysicalAddress.QuadPart = 0x100000;
+    dst.hDeviceSpecificAllocation = info[1].hAllocation;
+    dst.SegmentId = 1;
+    dst.PhysicalAddress.QuadPart = 0xF408000000ll;
+    ULONG dma[KMD_DMA_BUFFER_SIZE / 4] = {};
+    D3DDDI_PATCHLOCATIONLIST patches[KMD_PATCHLIST_SIZE] = {};
+    DXGKARG_PRESENT present = {};
+    present.Flags.Blt = 1;
+    present.pAllocationList = list;
+    present.SrcRect = present.DstRect = {0, 0, 1920, 1080};
+    present.pDmaBuffer = dma;
+    present.DmaSize = sizeof(dma);
+    present.pPatchLocationListOut = patches;
+    present.PatchLocationListOutSize = 3;
+    CHECK(KmdPresent(&context, &present) == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    CHECK(present.MultipassOffset == 1 && present.pDmaBuffer == dma + 14 && present.pPatchLocationListOut == patches + 3);
+    CHECK(dma[3] == 0x100000 && dma[5] == 0x08000000 && dma[6] == 0xF4);
+    CHECK(dma[10] == dma[3] && dma[12] == 0 && dma[13] == 0xF4);
+    present.pDmaBuffer = dma;
+    present.pPatchLocationListOut = patches;
+    present.PatchLocationListOutSize = KMD_PATCHLIST_SIZE;
+    CHECK(KmdPresent(&context, &present) == STATUS_SUCCESS && !present.MultipassOffset);
+    CHECK(dma[3] == 0x100000 + 7680 && dma[12] == 7680 && patches[0].DriverId == 7680);
+    present.pDmaBuffer = dma;
+    present.pPatchLocationListOut = patches;
+    present.DstRect.left = -1;
+    CHECK(!NT_SUCCESS(KmdPresent(&context, &present)));
+    present.Flags.Value = 0;
+    present.Flags.Flip = 1;
+    dst.hDeviceSpecificAllocation = NULL;
+    CHECK(KmdPresent(&context, &present) == STATUS_SUCCESS && present.pDmaBuffer == dma + 7 * 1080);
+    CHECK(dma[3] == 0x100000 && dma[5] == 0 && dma[6] == 0xF4);
+    present.Flags.Value = 0;
+    present.Flags.ColorFill = 1;
+    present.Color = 0xFF224466;
+    present.DstRect = { 3, 0, 17, 1 };
+    present.pDmaBuffer = dma;
+    present.pPatchLocationListOut = patches;
+    src.hDeviceSpecificAllocation = NULL;
+    dst.hDeviceSpecificAllocation = info[1].hAllocation;
+    CHECK(KmdPresent(&context, &present) == STATUS_SUCCESS && dma[3] == present.Color && dma[6] == 12 && dma[9] == 55);
+    HANDLE handles[] = { info[0].hAllocation, info[1].hAllocation };
+    DXGKARG_DESTROYALLOCATION destroy = {};
+    destroy.NumAllocations = 2;
+    destroy.pAllocationList = handles;
+    CHECK(KmdDestroyAllocation(&adapter, &destroy) == STATUS_SUCCESS && !outstanding);
+    return 0;
+}

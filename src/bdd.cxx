@@ -110,6 +110,17 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
         // after a pre-WDDM 1.2 driver. Since we can't draw anything, we should fail to start.
         return STATUS_UNSUCCESSFUL;
     }
+#ifdef BC250_KMD
+    // SDMA copies whole 32-bit pixels. It cannot convert a 16/24-bit POST surface.
+    const DXGK_DISPLAY_INFORMATION& Post = m_CurrentModes[0].DispInfo;
+    if ((Post.ColorFormat != D3DDDIFMT_A8R8G8B8 && Post.ColorFormat != D3DDDIFMT_X8R8G8B8) ||
+        !Post.Height || Post.Height > 0xFFFFu || Post.Width > (MAXUINT - 255u) / 4 ||
+        Post.Width > Post.Pitch / 4 || (Post.Pitch & 3) ||
+        (ULONGLONG)Post.Pitch * Post.Height > MAXULONG)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+#endif
     m_Flags.DriverStarted = TRUE;
 
     // BC-250 layer: maps the register BAR and reads state only. Engines start on request.
@@ -352,8 +363,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERI
             // Reset all caps values
             RtlZeroMemory(pDriverDisplayCaps, pQueryAdapterInfo->OutputDataSize);
 
-            // We claim to support virtual display mode.
+#ifndef BC250_KMD
+            // Only the software blitter can present virtual display modes.
             pDriverDisplayCaps->VirtualModeSupport = 1;
+#endif
 
             return STATUS_SUCCESS;
         }
@@ -569,12 +582,17 @@ NTSTATUS BASIC_DISPLAY_DRIVER::QueryVidPnHWCapability(_Inout_ DXGKARG_QUERYVIDPN
     BDD_ASSERT(pVidPnHWCaps->SourceId < MAX_VIEWS);
     BDD_ASSERT(pVidPnHWCaps->TargetId < MAX_CHILDREN);
 
+#ifdef BC250_KMD
+    // The full driver uses linear SDMA copies, bypassing the display-only software blitter.
+    RtlZeroMemory(&pVidPnHWCaps->VidPnHWCaps, sizeof(pVidPnHWCaps->VidPnHWCaps));
+#else
     pVidPnHWCaps->VidPnHWCaps.DriverRotation             = 1; // BDD does rotation in software
     pVidPnHWCaps->VidPnHWCaps.DriverScaling              = 0; // BDD does not support scaling
     pVidPnHWCaps->VidPnHWCaps.DriverCloning              = 0; // BDD does not support clone
     pVidPnHWCaps->VidPnHWCaps.DriverColorConvert         = 1; // BDD does color conversions in software
     pVidPnHWCaps->VidPnHWCaps.DriverLinkedAdapaterOutput = 0; // BDD does not support linked adapters
     pVidPnHWCaps->VidPnHWCaps.DriverRemoteDisplay        = 0; // BDD does not support remote displays
+#endif
 
     return STATUS_SUCCESS;
 }
@@ -610,6 +628,11 @@ VOID BASIC_DISPLAY_DRIVER::BlackOutScreen(D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceI
     {
         BYTE* MappedAddr = reinterpret_cast<BYTE*>(m_CurrentModes[SourceId].FrameBuffer.Ptr);
 
+#ifdef BC250_KMD
+        // The GPU can have written the GOP surface since the previous blank.
+        // Only PresentDisplayOnly tracks writes for the zero-range optimization.
+        RtlZeroMemory(MappedAddr, ScreenHeight * ScreenPitch);
+#else
         // Zero any memory at the start that hasn't been zeroed recently
         if (NewPhysAddrStart.QuadPart < m_CurrentModes[SourceId].ZeroedOutStart.QuadPart)
         {
@@ -639,6 +662,7 @@ VOID BASIC_DISPLAY_DRIVER::BlackOutScreen(D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceI
                 RtlZeroMemory(MappedAddr, (UINT)(NewPhysAddrEnd.QuadPart - m_CurrentModes[SourceId].ZeroedOutEnd.QuadPart));
             }
         }
+#endif
     }
 
     m_CurrentModes[SourceId].ZeroedOutStart.QuadPart = NewPhysAddrStart.QuadPart;

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
-// BC250Kmd.sys - full WDDM 1.2 kernel-mode driver for the AMD BC-250 (milestone M5b).
+// BC250Kmd.sys - experimental WDDM kernel-mode driver for the AMD BC-250 (milestone M5b).
 //
 // Display side: reuses the KMDOD class (VidPn, monitors, pointer, POST framebuffer ownership).
 // Render side (this file):
 //   * two segments: CPU-visible VRAM (carve-out through BAR0) and a GART aperture segment
 //   * allocations described by BC250_KMD_ALLOC_DESC (UMD) or standard allocations (dxgkrnl)
 //   * paging (transfer/fill) built as SDMA packets, aperture map/unmap through the GART
-//   * DMA buffers submitted to SDMA0 as indirect buffers, completion via FENCE + TRAP + IH
+//   * DMA buffers submitted to SDMA0 or the optional graphics ring, completion via IH
 //   * Present blt/color-fill built as SDMA COPY/FILL; blts to the primary go to the scanout buffer
 //   * TDR: halt and restart SDMA
-// Shaders are not available: graphics/compute (CP/RLC) is not brought up yet. See docs/ROADMAP.md.
+// Shaders are not available. See docs/ROADMAP.md.
 //
 // Built from the same sources as BC250Display.sys with BC250_KMD defined; installed with a
 // separate INF (package/bc250kmd.inf) only when explicitly selected.
@@ -23,7 +23,7 @@
 #define KMD_DMA_BUFFER_SIZE     (64 * 1024)
 #define KMD_PAGING_BUFFER_SIZE  (64 * 1024)
 #define KMD_ALLOCLIST_SIZE      1024
-#define KMD_PATCHLIST_SIZE      1024
+#define KMD_PATCHLIST_SIZE      4096
 #define KMD_MAX_COPY            0x200000u     // bytes per SDMA COPY/FILL packet
 
 struct KMD_ALLOCATION
@@ -43,7 +43,10 @@ struct KMD_CONTEXT
     UINT        NodeOrdinal;
 };
 
+#pragma code_seg(push)
+#pragma code_seg()
 static BASIC_DISPLAY_DRIVER* Adapter(HANDLE h) { return reinterpret_cast<BASIC_DISPLAY_DRIVER*>(h); }
+#pragma code_seg(pop)
 
 // ----------------------------------------------------------------------------------------------
 // Adapter lifetime
@@ -53,6 +56,11 @@ NTSTATUS KmdStartDevice(_In_ VOID* pCtx, _In_ DXGK_START_INFO* pStartInfo, _In_ 
                         _Out_ ULONG* pViews, _Out_ ULONG* pChildren)
 {
     PAGED_CODE();
+    BASIC_DISPLAY_DRIVER* adapter = Adapter(pCtx);
+    adapter->KmdQueryMask[0] = adapter->KmdQueryMask[1] = 0;
+    Bc250Trace(adapter->Pdo(), L"KmdQueryFailStatus", STATUS_SUCCESS);
+    Bc250Trace(adapter->Pdo(), L"KmdQueryFailType", 0);
+    Bc250Trace(adapter->Pdo(), L"KmdQueryFailSize", 0);
     NTSTATUS St = BddDdiStartDevice(pCtx, pStartInfo, pDxgk, pViews, pChildren);
     if (!NT_SUCCESS(St)) return St;
     Bc250Trace(Adapter(pCtx)->Pdo(), L"KmdStartStep", 1);
@@ -71,14 +79,61 @@ NTSTATUS KmdStartDevice(_In_ VOID* pCtx, _In_ DXGK_START_INFO* pStartInfo, _In_ 
 // Adapter info: caps, segments, UMD private data
 // ----------------------------------------------------------------------------------------------
 
+// QUERYSEGMENT and QUERYSEGMENT3 have distinct descriptor layouts. In particular,
+// Flags moved from the end to the beginning of the descriptor in WDDM 1.2.
+template<class T>
+static NTSTATUS QuerySegments(BC250_GPU* gpu, const DXGKARG_QUERYADAPTERINFO* p)
+{
+    if (p->OutputDataSize < sizeof(T)) return STATUS_BUFFER_TOO_SMALL;
+    T* out = static_cast<T*>(p->pOutputData);
+    if (out->pSegmentDescriptor)
+    {
+        if (out->NbSegment < 2) return STATUS_BUFFER_TOO_SMALL;
+        RtlZeroMemory(out->pSegmentDescriptor, 2 * sizeof(*out->pSegmentDescriptor));
+        auto& vram = out->pSegmentDescriptor[BC250_KMD_SEGMENT_VRAM - 1];
+        vram.BaseAddress.QuadPart = gpu->VramSegmentMc();
+        vram.CpuTranslatedAddress.QuadPart = gpu->VramSegmentCpu();
+        vram.Size = (SIZE_T)gpu->VramSegmentSize();
+        vram.CommitLimit = vram.Size;
+        vram.Flags.CpuVisible = 1;
+
+        auto& aperture = out->pSegmentDescriptor[BC250_KMD_SEGMENT_APERTURE - 1];
+        aperture.BaseAddress.QuadPart = gpu->ApertureBase();
+        aperture.Size = (SIZE_T)gpu->ApertureSize();
+        aperture.CommitLimit = aperture.Size;
+        aperture.Flags.Aperture = 1;
+        aperture.Flags.CacheCoherent = 1;
+    }
+    out->NbSegment = 2;
+    out->PagingBufferSegmentId = BC250_KMD_SEGMENT_APERTURE;
+    out->PagingBufferSize = KMD_PAGING_BUFFER_SIZE;
+    out->PagingBufferPrivateDataSize = 0;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO* p)
 {
     PAGED_CODE();
     BC250_GPU* Gpu = Adapter(hAdapter)->Gpu();
     Bc250Trace(Adapter(hAdapter)->Pdo(), L"KmdLastQueryType", (ULONG)p->Type);
+    if (!p->pOutputData) return STATUS_INVALID_PARAMETER;
 
     switch (p->Type)
     {
+    case DXGKQAITYPE_64BITONLYCAPS:
+    {
+        // Windows 11 build 26100 sends this four-byte query even to a WIN8 KMD.
+        if (p->OutputDataSize < sizeof(DXGK_64_BIT_ONLY_CAPS)) return STATUS_BUFFER_TOO_SMALL;
+        auto* caps = static_cast<DXGK_64_BIT_ONLY_CAPS*>(p->pOutputData);
+        caps->Value = 0;
+        caps->SupportsOnly64Bit = 1; // only the native x64 UMD is packaged
+        return STATUS_SUCCESS;
+    }
+    case DXGKQAITYPE_WDDMDEVICECAPS:
+        if (p->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS)) return STATUS_BUFFER_TOO_SMALL;
+        static_cast<DXGK_WDDMDEVICECAPS*>(p->pOutputData)->WDDMVersion = DXGKDDI_WDDMv1;
+        return STATUS_SUCCESS;
+
     case DXGKQAITYPE_DRIVERCAPS:
     {
         // WIN8-sized buffer (see BDD QueryAdapterInfo): fill only what the declared version has
@@ -90,49 +145,21 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
         c->MaxAllocationListSlotId = KMD_ALLOCLIST_SIZE;
         c->ApertureSegmentCommitLimit = (SIZE_T)Gpu->ApertureSize();
         c->PresentationCaps.SupportKernelModeCommandBuffer = FALSE;
-        c->SchedulingCaps.MultiEngineAware = 0;
+        // Without this flag dxgkrnl passes a device in place of our KMD_CONTEXT.
+        c->SchedulingCaps.MultiEngineAware = 1;
         c->MemoryManagementCaps.PagingNode = 0;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = Gpu->KmdCpReady() ? 2 : 1;   // 0 = SDMA, 1 = CP graphics
-        // Claiming WDDM 1.2 makes dxgkrnl enforce every mandatory 1.2 feature (DirectFlip, offer/reclaim,
-        // preemption...) and refuse the adapter when one is missing (seen on hardware: code 43 right after
-        // this query). Report WDDM 1.1-level caps and none of the 1.2 features.
+        // WIN8 callback table for POST ownership, legacy render caps. A full
+        // WDDM 1.2 declaration also requires DirectFlip, GDI and per-engine TDR.
         c->WDDMVersion = DXGKDDI_WDDMv1;
         Bc250Trace(Adapter(hAdapter)->Pdo(), L"KmdCapsReported", c->WDDMVersion);
         return STATUS_SUCCESS;
     }
 
+    case DXGKQAITYPE_QUERYSEGMENT:
+        return QuerySegments<DXGK_QUERYSEGMENTOUT>(Gpu, p);
     case DXGKQAITYPE_QUERYSEGMENT3:
-    {
-        if (p->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT3)) return STATUS_BUFFER_TOO_SMALL;
-        DXGK_QUERYSEGMENTOUT3* o = (DXGK_QUERYSEGMENTOUT3*)p->pOutputData;
-        if (!o->pSegmentDescriptor)
-        {
-            o->NbSegment = 2;
-            return STATUS_SUCCESS;
-        }
-        if (o->NbSegment < 2) return STATUS_BUFFER_TOO_SMALL;
-        RtlZeroMemory(o->pSegmentDescriptor, 2 * sizeof(DXGK_SEGMENTDESCRIPTOR3));
-
-        DXGK_SEGMENTDESCRIPTOR3* v = &o->pSegmentDescriptor[0];       // segment 1: VRAM
-        v->BaseAddress.QuadPart = (LONGLONG)Gpu->VramSegmentMc();
-        v->CpuTranslatedAddress.QuadPart = (LONGLONG)Gpu->VramSegmentCpu();
-        v->Size = (SIZE_T)Gpu->VramSegmentSize();
-        v->CommitLimit = v->Size;
-        v->Flags.CpuVisible = 1;
-
-        DXGK_SEGMENTDESCRIPTOR3* a = &o->pSegmentDescriptor[1];       // segment 2: GART aperture
-        a->BaseAddress.QuadPart = (LONGLONG)Gpu->ApertureBase();
-        a->Size = (SIZE_T)Gpu->ApertureSize();
-        a->CommitLimit = a->Size;
-        a->Flags.Aperture = 1;
-        a->Flags.CacheCoherent = 1;                                    // snooped PTEs
-
-        o->NbSegment = 2;
-        o->PagingBufferSegmentId = BC250_KMD_SEGMENT_APERTURE;
-        o->PagingBufferSize = KMD_PAGING_BUFFER_SIZE;
-        o->PagingBufferPrivateDataSize = 0;
-        return STATUS_SUCCESS;
-    }
+        return QuerySegments<DXGK_QUERYSEGMENTOUT3>(Gpu, p);
 
     case DXGKQAITYPE_UMDRIVERPRIVATE:
     {
@@ -141,6 +168,7 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
         RtlZeroMemory(i, sizeof(*i));
         i->Magic = BC250_KMD_ALLOC_MAGIC;
         i->Version = 1;
+        i->DeviceId = Gpu->DeviceId();
         i->VramSegmentMc = Gpu->VramSegmentMc();
         i->VramSegmentSize = Gpu->VramSegmentSize();
         i->ApertureBase = Gpu->ApertureBase();
@@ -156,16 +184,16 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
     }
 }
 
-static ULONG g_QueryMask, g_QueryMaskHi;
 NTSTATUS APIENTRY KmdQueryAdapterInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO* p)
 {
     PAGED_CODE();
     NTSTATUS St = KmdQueryAdapterInfoImpl(hAdapter, p);
     DEVICE_OBJECT* Pdo = Adapter(hAdapter)->Pdo();
     ULONG Type = (ULONG)p->Type;
-    if (Type < 32) g_QueryMask |= 1u << Type; else if (Type < 64) g_QueryMaskHi |= 1u << (Type - 32);
-    Bc250Trace(Pdo, L"KmdQueryMask", g_QueryMask);
-    Bc250Trace(Pdo, L"KmdQueryMaskHi", g_QueryMaskHi);
+    auto& mask = Adapter(hAdapter)->KmdQueryMask;
+    if (Type < 64) InterlockedOr(&mask[Type / 32], (LONG)(1u << (Type % 32)));
+    Bc250Trace(Pdo, L"KmdQueryMask", mask[0]);
+    Bc250Trace(Pdo, L"KmdQueryMaskHi", mask[1]);
     if (!NT_SUCCESS(St))
     {
         Bc250Trace(Pdo, L"KmdQueryFailType", Type);
@@ -200,12 +228,16 @@ NTSTATUS APIENTRY KmdDestroyDevice(_In_ CONST HANDLE hDevice)
 NTSTATUS APIENTRY KmdCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEXT* p)
 {
     PAGED_CODE();
+    const KMD_DEVICE* device = static_cast<KMD_DEVICE*>(hDevice);
+    if (p->NodeOrdinal >= (device->pAdapter->Gpu()->KmdCpReady() ? 2u : 1u))
+        return STATUS_INVALID_PARAMETER;
     KMD_CONTEXT* c = (KMD_CONTEXT*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KMD_CONTEXT), KMD_TAG);
     if (!c) return STATUS_NO_MEMORY;
     c->pDevice = (KMD_DEVICE*)hDevice;
     c->NodeOrdinal = p->NodeOrdinal;
     p->hContext = c;
-    RtlZeroMemory(&p->ContextInfo, sizeof(p->ContextInfo));
+    // Caps and PagingCompanionNodeId are absent from the WIN8 caller's buffer.
+    p->ContextInfo.Reserved = 0;
     p->ContextInfo.DmaBufferSize = KMD_DMA_BUFFER_SIZE;
     p->ContextInfo.DmaBufferSegmentSet = 1u << (BC250_KMD_SEGMENT_APERTURE - 1);   // DMA buffers live in the GART
     p->ContextInfo.DmaBufferPrivateDataSize = 0;
@@ -225,8 +257,20 @@ NTSTATUS APIENTRY KmdDestroyContext(_In_ CONST HANDLE hContext)
 // Allocations
 // ----------------------------------------------------------------------------------------------
 
-static void DescribeSurface(BC250_KMD_ALLOC_DESC* d, UINT Width, UINT Height, D3DDDIFORMAT Format, UINT Flags)
+static bool ValidAllocation(const BC250_KMD_ALLOC_DESC& d)
 {
+    const UINT flags = BC250_KMD_ALLOC_PRIMARY | BC250_KMD_ALLOC_SHADOW |
+                       BC250_KMD_ALLOC_STAGING | BC250_KMD_ALLOC_CPUVISIBLE;
+    return d.Magic == BC250_KMD_ALLOC_MAGIC && !(d.Flags & ~flags) && d.Size && d.Size <= 0x40000000ull &&
+           d.Width && d.Height && !(d.Pitch & 3) && d.Width <= d.Pitch / 4 &&
+           (ULONGLONG)d.Pitch * d.Height <= d.Size &&
+           (d.Format == D3DDDIFMT_UNKNOWN || d.Format == D3DDDIFMT_X8R8G8B8 || d.Format == D3DDDIFMT_A8R8G8B8);
+}
+
+static bool DescribeSurface(BC250_KMD_ALLOC_DESC* d, UINT Width, UINT Height, D3DDDIFORMAT Format, UINT Flags)
+{
+    if (!Width || Width > (MAXULONG - 255u) / 4 || !Height || Height > 0xFFFFu ||
+        (Format != D3DDDIFMT_X8R8G8B8 && Format != D3DDDIFMT_A8R8G8B8)) return false;
     RtlZeroMemory(d, sizeof(*d));
     d->Magic = BC250_KMD_ALLOC_MAGIC;
     d->Flags = Flags;
@@ -235,31 +279,39 @@ static void DescribeSurface(BC250_KMD_ALLOC_DESC* d, UINT Width, UINT Height, D3
     d->Format = (bckmd_u32)Format;
     d->Pitch = (Width * 4 + 255) & ~255u;   // 32-bpp formats only
     d->Size = ((bckmd_u64)d->Pitch * Height + 0xFFFF) & ~0xFFFFull;
+    return ValidAllocation(*d);
 }
 
 NTSTATUS APIENTRY KmdCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOCATION* p)
 {
     PAGED_CODE();
-    UNREFERENCED_PARAMETER(hAdapter);
-    for (UINT i = 0; i < p->NumAllocations; ++i)
+    if (!p->NumAllocations || !p->pAllocationInfo) return STATUS_INVALID_PARAMETER;
+    const BC250_GPU* gpu = Adapter(hAdapter)->Gpu();
+    UINT i = 0;
+    NTSTATUS failure = STATUS_INVALID_PARAMETER;
+    for (; i < p->NumAllocations; ++i)
     {
         DXGK_ALLOCATIONINFO* ai = &p->pAllocationInfo[i];
-        if (!ai->pPrivateDriverData || ai->PrivateDriverDataSize < sizeof(BC250_KMD_ALLOC_DESC)) return STATUS_INVALID_PARAMETER;
-        const BC250_KMD_ALLOC_DESC* in = (const BC250_KMD_ALLOC_DESC*)ai->pPrivateDriverData;
-        if (in->Magic != BC250_KMD_ALLOC_MAGIC || !in->Size || in->Size > 0x40000000ull) return STATUS_INVALID_PARAMETER;
+        if (!ai->pPrivateDriverData || ai->PrivateDriverDataSize < sizeof(BC250_KMD_ALLOC_DESC)) break;
+        BC250_KMD_ALLOC_DESC desc;
+        RtlCopyMemory(&desc, ai->pPrivateDriverData, sizeof(desc));
+        if (!ValidAllocation(desc)) break;
+        if ((desc.Flags & BC250_KMD_ALLOC_PRIMARY) &&
+            (desc.VidPnSourceId || desc.Width != gpu->ScanoutWidth() || desc.Height != gpu->ScanoutHeight() ||
+             desc.Format == D3DDDIFMT_UNKNOWN || (desc.Flags & (BC250_KMD_ALLOC_STAGING | BC250_KMD_ALLOC_SHADOW)))) break;
 
         KMD_ALLOCATION* a = (KMD_ALLOCATION*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KMD_ALLOCATION), KMD_TAG);
-        if (!a) return STATUS_NO_MEMORY;
-        a->Desc = *in;
+        if (!a) { failure = STATUS_NO_MEMORY; break; }
+        a->Desc = desc;
 
         ai->hAllocation = a;
-        ai->Size = (SIZE_T)((in->Size + 0xFFF) & ~0xFFFull);
+        ai->Size = (SIZE_T)((desc.Size + 0xFFF) & ~0xFFFull);
         ai->Alignment = 0x1000;
         ai->PitchAlignedSize = 0;
         ai->HintedBank.Value = 0;
         ai->PreferredSegment.Value = 0;
         ai->Flags.Value = 0;
-        if (in->Flags & BC250_KMD_ALLOC_STAGING)
+        if (desc.Flags & BC250_KMD_ALLOC_STAGING)
         {
             ai->SupportedReadSegmentSet = 1u << (BC250_KMD_SEGMENT_APERTURE - 1);
             ai->SupportedWriteSegmentSet = 1u << (BC250_KMD_SEGMENT_APERTURE - 1);
@@ -272,14 +324,22 @@ NTSTATUS APIENTRY KmdCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKAR
             ai->SupportedWriteSegmentSet = 0x3;
             ai->PreferredSegment.SegmentId0 = BC250_KMD_SEGMENT_VRAM;
             ai->PreferredSegment.Direction0 = 0;
-            if (in->Flags & (BC250_KMD_ALLOC_PRIMARY | BC250_KMD_ALLOC_CPUVISIBLE)) ai->Flags.CpuVisible = 1;
+            if (desc.Flags & (BC250_KMD_ALLOC_PRIMARY | BC250_KMD_ALLOC_CPUVISIBLE)) ai->Flags.CpuVisible = 1;
         }
         ai->EvictionSegmentSet = 0;   // evict to system memory
         ai->MaximumRenamingListLength = 0;
         ai->pAllocationUsageHint = NULL;
         ai->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     }
-    return STATUS_SUCCESS;
+    if (i == p->NumAllocations) return STATUS_SUCCESS;
+    // The runtime does not call DestroyAllocation for a failed batch.
+    while (i)
+    {
+        auto& entry = p->pAllocationInfo[--i];
+        ExFreePoolWithTag(entry.hAllocation, KMD_TAG);
+        entry.hAllocation = NULL;
+    }
+    return failure;
 }
 
 NTSTATUS APIENTRY KmdDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROYALLOCATION* p)
@@ -319,13 +379,14 @@ NTSTATUS APIENTRY KmdGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
         p->AllocationPrivateDriverDataSize = sizeof(BC250_KMD_ALLOC_DESC);
         return STATUS_SUCCESS;
     }
+    if (p->AllocationPrivateDriverDataSize < sizeof(BC250_KMD_ALLOC_DESC)) return STATUS_BUFFER_TOO_SMALL;
     BC250_KMD_ALLOC_DESC* d = (BC250_KMD_ALLOC_DESC*)p->pAllocationPrivateDriverData;
     switch (p->StandardAllocationType)
     {
     case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE:
     {
         D3DKMDT_SHAREDPRIMARYSURFACEDATA* s = p->pCreateSharedPrimarySurfaceData;
-        DescribeSurface(d, s->Width, s->Height, s->Format, BC250_KMD_ALLOC_PRIMARY);
+        if (!s || !DescribeSurface(d, s->Width, s->Height, s->Format, BC250_KMD_ALLOC_PRIMARY)) return STATUS_NOT_SUPPORTED;
         d->VidPnSourceId = s->VidPnSourceId;
         d->RefreshNum = s->RefreshRate.Numerator;
         d->RefreshDen = s->RefreshRate.Denominator;
@@ -334,21 +395,24 @@ NTSTATUS APIENTRY KmdGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
     {
         D3DKMDT_SHADOWSURFACEDATA* s = p->pCreateShadowSurfaceData;
-        DescribeSurface(d, s->Width, s->Height, s->Format, BC250_KMD_ALLOC_SHADOW | BC250_KMD_ALLOC_CPUVISIBLE);
+        if (!s || !DescribeSurface(d, s->Width, s->Height, s->Format, BC250_KMD_ALLOC_SHADOW | BC250_KMD_ALLOC_CPUVISIBLE))
+            return STATUS_NOT_SUPPORTED;
         s->Pitch = d->Pitch;
         break;
     }
     case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE:
     {
         D3DKMDT_STAGINGSURFACEDATA* s = p->pCreateStagingSurfaceData;
-        DescribeSurface(d, s->Width, s->Height, D3DDDIFMT_X8R8G8B8, BC250_KMD_ALLOC_STAGING);
+        if (!s || !DescribeSurface(d, s->Width, s->Height, D3DDDIFMT_X8R8G8B8, BC250_KMD_ALLOC_STAGING))
+            return STATUS_NOT_SUPPORTED;
         s->Pitch = d->Pitch;
         break;
     }
     case D3DKMDT_STANDARDALLOCATION_GDISURFACE:
     {
         D3DKMDT_GDISURFACEDATA* s = p->pCreateGdiSurfaceData;
-        DescribeSurface(d, s->Width, s->Height, s->Format, BC250_KMD_ALLOC_CPUVISIBLE);
+        if (!s || !DescribeSurface(d, s->Width, s->Height, s->Format, BC250_KMD_ALLOC_CPUVISIBLE))
+            return STATUS_NOT_SUPPORTED;
         s->Pitch = d->Pitch;
         break;
     }
@@ -370,6 +434,7 @@ NTSTATUS APIENTRY KmdOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKAR
         g.hObject = p->pOpenAllocation[i].hAllocation;
         g.Type = DXGK_HANDLE_ALLOCATION;
         p->pOpenAllocation[i].hDeviceSpecificAllocation = Dxgk->DxgkCbGetHandleData(&g);
+        if (!p->pOpenAllocation[i].hDeviceSpecificAllocation) return STATUS_INVALID_HANDLE;
     }
     return STATUS_SUCCESS;
 }
@@ -423,23 +488,33 @@ static UINT EmitFill(ULONG* p, ULONGLONG Dst, ULONG Value, ULONG Bytes)
 }
 
 // ----------------------------------------------------------------------------------------------
-// Submission path (called by the scheduler; must be non-paged)
+// Submission path. Patch runs at PASSIVE_LEVEL, SubmitCommand must be non-paged.
 // ----------------------------------------------------------------------------------------------
+
+#include "bc250_kmd_packets.h"
 
 NTSTATUS APIENTRY KmdPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH* p)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UCHAR* Buf = (UCHAR*)p->pDmaBuffer;
-    for (UINT i = p->PatchLocationListSubmissionStart;
-         i < p->PatchLocationListSubmissionStart + p->PatchLocationListSubmissionLength; ++i)
+    PAGED_CODE();
+    if (!p->PatchLocationListSubmissionLength) return STATUS_SUCCESS;
+    const UINT Start = p->DmaBufferSubmissionStartOffset;
+    const UINT End = p->DmaBufferSubmissionEndOffset;
+    auto* Dma = static_cast<UINT*>(p->pDmaBuffer);
+    if (!Dma || ((Start | End) & 3) || Start >= End || End > p->DmaBufferSize)
+        return STATUS_SUCCESS;
+
+    // A failure status here causes VIDEO_SCHEDULER_INTERNAL_ERROR. User input
+    // was already checked in Render. If VidMm cannot supply a valid relocation,
+    // neutralize the submission, including any later attempts to repatch it.
+    const auto* Context = static_cast<const KMD_CONTEXT*>(p->hContext);
+    const UINT Nop = Context && Context->NodeOrdinal == 1 ? 0xFFFF1000u : 0u;
+    if (Dma[Start / 4] == Nop) return STATUS_SUCCESS;
+    if (!KmdPackets::Repatch(*Adapter(hAdapter)->Gpu(), Dma, Start, End, p->pPatchLocationList,
+                             p->PatchLocationListSize, p->PatchLocationListSubmissionStart,
+                             p->PatchLocationListSubmissionLength, p->pAllocationList, p->AllocationListSize))
     {
-        const D3DDDI_PATCHLOCATIONLIST* l = &p->pPatchLocationList[i];
-        if (l->AllocationIndex >= p->AllocationListSize || l->PatchOffset + 8 > p->DmaBufferSize) continue;
-        const DXGK_ALLOCATIONLIST* a = &p->pAllocationList[l->AllocationIndex];
-        if (!a->SegmentId) continue;
-        ULONGLONG Addr = (ULONGLONG)a->PhysicalAddress.QuadPart + l->AllocationOffset;
-        *(ULONG*)(Buf + l->PatchOffset) = (ULONG)Addr;
-        *(ULONG*)(Buf + l->PatchOffset + 4) = (ULONG)(Addr >> 32);
+        for (UINT i = Start / 4; i < End / 4; ++i) Dma[i] = Nop;
+        BDD_LOG_ERROR0("BC250Kmd: invalid DMA relocation");
     }
     return STATUS_SUCCESS;
 }
@@ -447,10 +522,18 @@ NTSTATUS APIENTRY KmdPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH*
 NTSTATUS APIENTRY KmdSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMAND* p)
 {
     BC250_GPU* Gpu = Adapter(hAdapter)->Gpu();
-    ULONGLONG Ib = (ULONGLONG)p->DmaBufferPhysicalAddress.QuadPart + p->DmaBufferSubmissionStartOffset;
-    ULONG Dwords = (p->DmaBufferSubmissionEndOffset - p->DmaBufferSubmissionStartOffset) / 4;
-    if (p->DmaBufferSegmentId != BC250_KMD_SEGMENT_APERTURE && p->DmaBufferSegmentId != BC250_KMD_SEGMENT_VRAM) Dwords = 0;
-    if (p->NodeOrdinal == 1) Gpu->KmdSubmitCp(Ib, Dwords, p->SubmissionFenceId);
+    const auto* context = static_cast<const KMD_CONTEXT*>(p->hContext);
+    const UINT node = context ? context->NodeOrdinal : p->NodeOrdinal;
+    const UINT start = p->DmaBufferSubmissionStartOffset, end = p->DmaBufferSubmissionEndOffset;
+    const ULONGLONG Ib = (ULONGLONG)p->DmaBufferPhysicalAddress.QuadPart + start;
+    ULONG Dwords = 0;
+    // Never let the SDMA IB address mask round a split down into another packet.
+    // Null-render and context-switch requests still require a completion fence.
+    if (!p->Flags.NullRendering && !p->Flags.ContextSwitch &&
+        (p->DmaBufferSegmentId == BC250_KMD_SEGMENT_APERTURE || p->DmaBufferSegmentId == BC250_KMD_SEGMENT_VRAM) &&
+        start < end && end <= p->DmaBufferSize && !((end - start) & 3) && !(Ib & (node ? 3u : 31u)))
+        Dwords = (end - start) / 4;
+    if (node == 1) Gpu->KmdSubmitCp(Ib, Dwords, p->SubmissionFenceId);
     else Gpu->KmdSubmit(Ib, Dwords, p->SubmissionFenceId);
     return STATUS_SUCCESS;
 }
@@ -502,17 +585,25 @@ NTSTATUS APIENTRY KmdGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GET
 
 static NTSTATUS CpuTransferMdl(BC250_GPU* Gpu, ULONGLONG SegAddr, MDL* pMdl, UINT MdlPageOffset, SIZE_T Offset, SIZE_T Size, BOOLEAN ToMdl)
 {
+    // TransferOffset is relative to segment memory only. MdlOffset already
+    // selects the first system page for the current transfer.
+    const SIZE_T mdlStart = (SIZE_T)MdlPageOffset * PAGE_SIZE;
+    const ULONGLONG vramStart = SegAddr - Gpu->VramSegmentMc();
+    const ULONGLONG limit = Gpu->VramSegmentSize();
+    if (!Size || vramStart > limit || Offset > limit - vramStart || Size > limit - vramStart - Offset ||
+        mdlStart > MmGetMdlByteCount(pMdl) || Size > MmGetMdlByteCount(pMdl) - mdlStart)
+        return STATUS_INVALID_PARAMETER;
     // VRAM <-> system memory without a GART window: wait for SDMA, then copy with the CPU through BAR0.
     if (!Gpu->KmdWaitIdle(2000000)) return STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE;
     UCHAR* Sys = (UCHAR*)MmGetSystemAddressForMdlSafe(pMdl, NormalPagePriority | MdlMappingNoExecute);
     if (!Sys) return STATUS_INSUFFICIENT_RESOURCES;
-    Sys += (SIZE_T)MdlPageOffset * PAGE_SIZE;
+    Sys += mdlStart;
     PHYSICAL_ADDRESS Pa;
-    Pa.QuadPart = (LONGLONG)(Gpu->VramSegmentCpu() + (SegAddr - Gpu->VramSegmentMc()) + Offset);
+    Pa.QuadPart = (LONGLONG)(Gpu->VramSegmentCpu() + vramStart + Offset);
     PVOID Io = MmMapIoSpaceEx(Pa, Size, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (!Io) return STATUS_INSUFFICIENT_RESOURCES;
-    if (ToMdl) RtlCopyMemory(Sys + Offset, Io, Size);
-    else       RtlCopyMemory(Io, Sys + Offset, Size);
+    if (ToMdl) RtlCopyMemory(Sys, Io, Size);
+    else       RtlCopyMemory(Io, Sys, Size);
     MmUnmapIoSpace(Io, Size);
     return STATUS_SUCCESS;
 }
@@ -578,7 +669,12 @@ NTSTATUS APIENTRY KmdBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_
     case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
     {
         auto& m = p->MapApertureSegment;
-        if (m.SegmentId != BC250_KMD_SEGMENT_APERTURE || !m.pMdl) return STATUS_INVALID_PARAMETER;
+        const SIZE_T pages = (SIZE_T)(Gpu->ApertureSize() / PAGE_SIZE);
+        if (m.SegmentId != BC250_KMD_SEGMENT_APERTURE || !m.pMdl ||
+            m.OffsetInPages > pages || m.NumberOfPages > pages - m.OffsetInPages ||
+            (ULONGLONG)m.MdlOffset + m.NumberOfPages >
+                ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(m.pMdl), MmGetMdlByteCount(m.pMdl)))
+            return STATUS_INVALID_PARAMETER;
         PFN_NUMBER* Pfns = MmGetMdlPfnArray(m.pMdl) + m.MdlOffset;
         Gpu->GartMapPages(Gpu->ApertureBase() + (ULONGLONG)m.OffsetInPages * PAGE_SIZE, Pfns, m.NumberOfPages);
         break;
@@ -587,7 +683,10 @@ NTSTATUS APIENTRY KmdBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_
     case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
     {
         auto& u = p->UnmapApertureSegment;
-        if (u.SegmentId != BC250_KMD_SEGMENT_APERTURE) return STATUS_INVALID_PARAMETER;
+        const SIZE_T pages = (SIZE_T)(Gpu->ApertureSize() / PAGE_SIZE);
+        if (u.SegmentId != BC250_KMD_SEGMENT_APERTURE ||
+            u.OffsetInPages > pages || u.NumberOfPages > pages - u.OffsetInPages)
+            return STATUS_INVALID_PARAMETER;
         Gpu->GartUnmapPages(Gpu->ApertureBase() + (ULONGLONG)u.OffsetInPages * PAGE_SIZE, u.NumberOfPages);
         break;
     }
@@ -607,87 +706,158 @@ NTSTATUS APIENTRY KmdBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_
 NTSTATUS APIENTRY KmdRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER* p)
 {
     PAGED_CODE();
-    UNREFERENCED_PARAMETER(hContext);
-    // The UMD builds SDMA packets directly; validate sizes and pass them through with their patch list.
-    if (p->CommandLength > p->DmaSize) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    if (p->PatchLocationListInSize > p->PatchLocationListOutSize) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    RtlCopyMemory(p->pDmaBuffer, p->pCommand, p->CommandLength);
-    RtlCopyMemory(p->pPatchLocationListOut, p->pPatchLocationListIn, p->PatchLocationListInSize * sizeof(D3DDDI_PATCHLOCATIONLIST));
-    p->pDmaBuffer = (UCHAR*)p->pDmaBuffer + p->CommandLength;
-    p->pPatchLocationListOut += p->PatchLocationListInSize;
-    return STATUS_SUCCESS;
+    const auto* Context = static_cast<const KMD_CONTEXT*>(hContext);
+    const UINT Length = p->CommandLength;
+    const UINT Count = p->PatchLocationListInSize;
+    if (!Context || !Length || (Length & 3) || Length > KMD_DMA_BUFFER_SIZE ||
+        !Count || Count > KMD_PATCHLIST_SIZE || p->AllocationListSize > KMD_ALLOCLIST_SIZE ||
+        !p->pCommand || !p->pPatchLocationListIn || !p->pDmaBuffer || !p->pPatchLocationListOut)
+        return STATUS_INVALID_PARAMETER;
+    if (Length > p->DmaSize || Count > p->PatchLocationListOutSize)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+
+    // Both input arrays live in user memory. Read each once under SEH, then
+    // validate and prepatch the bounded snapshot before publishing any bytes.
+    const SIZE_T PatchBytes = Count * sizeof(D3DDDI_PATCHLOCATIONLIST);
+    auto* Words = static_cast<UINT*>(ExAllocatePool2(POOL_FLAG_PAGED, Length + PatchBytes, KMD_TAG));
+    if (!Words) return STATUS_NO_MEMORY;
+    auto* Patches = reinterpret_cast<D3DDDI_PATCHLOCATIONLIST*>(Words + Length / 4);
+    __try
+    {
+        ProbeForRead(const_cast<VOID*>(p->pCommand), Length, 1);
+        ProbeForRead(p->pPatchLocationListIn, PatchBytes, 1);
+        RtlCopyMemory(Words, p->pCommand, Length);
+        RtlCopyMemory(Patches, p->pPatchLocationListIn, PatchBytes);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ExFreePoolWithTag(Words, KMD_TAG);
+        return STATUS_INVALID_USER_BUFFER;
+    }
+
+    const bool Valid = KmdPackets::Translate(*Context->pDevice->pAdapter->Gpu(), Context->NodeOrdinal,
+                                            Words, Length / 4, Patches, Count,
+                                            p->pAllocationList, p->AllocationListSize);
+    if (Valid)
+    {
+        RtlCopyMemory(p->pDmaBuffer, Words, Length);
+        RtlCopyMemory(p->pPatchLocationListOut, Patches, PatchBytes);
+        p->pDmaBuffer = (UCHAR*)p->pDmaBuffer + Length;
+        p->pPatchLocationListOut += Count;
+    }
+    ExFreePoolWithTag(Words, KMD_TAG);
+    return Valid ? STATUS_SUCCESS : STATUS_ILLEGAL_INSTRUCTION;
 }
 
-static BOOLEAN AddPatch(DXGKARG_PRESENT* p, UINT AllocIndex, UINT AllocOffset, UINT PatchOffset)
+static bool PatchPresentAddress(const BC250_GPU& gpu, const DXGKARG_PRESENT& p, UINT index,
+                                UINT offset, UINT bytes, ULONG* address, D3DDDI_PATCHLOCATIONLIST*& patch)
 {
-    if (!p->PatchLocationListOutSize) return FALSE;
-    D3DDDI_PATCHLOCATIONLIST* l = p->pPatchLocationListOut;
-    RtlZeroMemory(l, sizeof(*l));
-    l->AllocationIndex = AllocIndex;
-    l->AllocationOffset = AllocOffset;
-    l->PatchOffset = PatchOffset;
-    ++p->pPatchLocationListOut;
-    --p->PatchLocationListOutSize;
-    return TRUE;
+    UINT words[2];
+    if (!KmdPackets::Resolve(gpu, p.pAllocationList[index], offset, bytes, true, words)) return false;
+    // The runtime can skip Patch for resident allocations, or relocate them before submission.
+    address[0] = words[0];
+    address[1] = words[1];
+    *patch = {};
+    patch->AllocationIndex = index;
+    patch->Value = index; // slot ID
+    patch->AllocationOffset = offset;
+    patch->PatchOffset = (UINT)((UCHAR*)address - (UCHAR*)p.pDmaBuffer);
+    patch->DriverId = bytes;
+    ++patch;
+    return true;
 }
 
 NTSTATUS APIENTRY KmdPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT* p)
 {
     PAGED_CODE();
-    KMD_CONTEXT* c = (KMD_CONTEXT*)hContext;
-    BC250_GPU* Gpu = c->pDevice->pAdapter->Gpu();
-    const DXGK_ALLOCATIONLIST* Src = &p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX];
-    const DXGK_ALLOCATIONLIST* Dst = &p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX];
-    const KMD_ALLOCATION* SrcA = (const KMD_ALLOCATION*)Src->hDeviceSpecificAllocation;
-    const KMD_ALLOCATION* DstA = (const KMD_ALLOCATION*)Dst->hDeviceSpecificAllocation;
-    if (!DstA) return STATUS_INVALID_PARAMETER;
+    const auto* ctx = static_cast<const KMD_CONTEXT*>(hContext);
+    if (!ctx || ctx->NodeOrdinal || !p->pAllocationList || !p->pDmaBuffer || !p->pPatchLocationListOut ||
+        p->SubRectCnt > 0xFFFF || (p->SubRectCnt && !p->pDstSubRects)) return STATUS_INVALID_PARAMETER;
 
-    // Blts to the primary go straight to the scanout surface (no DCN flips yet)
-    const BOOLEAN ToScanout = (DstA->Desc.Flags & BC250_KMD_ALLOC_PRIMARY) != 0 && Gpu->ScanoutMc() != 0;
-    const UINT DstPitch = ToScanout ? Gpu->ScanoutPitch() : DstA->Desc.Pitch;
+    const bool flip = p->Flags.Flip != 0, fill = p->Flags.ColorFill != 0;
+    if (p->Flags.Blt + p->Flags.Flip + p->Flags.ColorFill != 1 ||
+        p->Flags.Rotate || p->Flags.SrcColorKey || p->Flags.DstColorKey || p->Flags.LinearToSrgb ||
+        p->Flags.FlipStereo || p->Flags.FlipWithMultiPlaneOverlay || p->Flags.BltStereoUseRight)
+        return STATUS_NOT_SUPPORTED;
 
-    ULONG* Out = (ULONG*)p->pDmaBuffer;
-    const UINT Room = p->DmaSize / 4;
-    UINT Used = 0;
-    UINT Rects = p->SubRectCnt ? p->SubRectCnt : 1;
-    UINT RectIdx = p->MultipassOffset >> 16, Row = p->MultipassOffset & 0xFFFF;
+    const auto* src = static_cast<const KMD_ALLOCATION*>(p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
+    const auto* dst = static_cast<const KMD_ALLOCATION*>(p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation);
+    if ((!fill && (!src || !ValidAllocation(src->Desc))) || (!flip && (!dst || !ValidAllocation(dst->Desc))) ||
+        (flip && dst)) return STATUS_INVALID_PARAMETER;
 
-    for (; RectIdx < Rects; ++RectIdx, Row = 0)
+    const auto& gpu = *ctx->pDevice->pAdapter->Gpu();
+    const auto& mode = *ctx->pDevice->pAdapter->GetCurrentMode(0);
+    const bool primary = flip || (dst->Desc.Flags & BC250_KMD_ALLOC_PRIMARY);
+    const bool visible = primary && mode.Flags.FrameBufferIsActive && !mode.Flags.SourceNotVisible;
+    const ULONGLONG gop = visible ? gpu.ScanoutMc() : 0;
+    if (visible && !gop) return STATUS_DEVICE_NOT_READY;
+    if (flip && !visible) return STATUS_SUCCESS;
+
+    // A source-only flip copies the full frame to the fixed POST surface. A blt
+    // or fill also updates the actual primary allocation for later readback.
+    const RECT native = { 0, 0, (LONG)gpu.ScanoutWidth(), (LONG)gpu.ScanoutHeight() };
+    const RECT target = flip ? native : p->DstRect;
+    const RECT source = flip ? native : p->SrcRect;
+    const UINT width = primary ? gpu.ScanoutWidth() : dst->Desc.Width;
+    const UINT height = primary ? gpu.ScanoutHeight() : dst->Desc.Height;
+    if (!fill && ((LONGLONG)target.right - target.left != (LONGLONG)source.right - source.left ||
+                  (LONGLONG)target.bottom - target.top != (LONGLONG)source.bottom - source.top))
+        return STATUS_NOT_SUPPORTED; // no scaling
+    if (flip && (src->Desc.Width != width || src->Desc.Height != height)) return STATUS_INVALID_PARAMETER;
+
+    const UINT rects = !flip && p->SubRectCnt ? p->SubRectCnt : 1;
+    const UINT wordsPerRow = (fill ? 5u : 7u) * ((!flip && visible) ? 2u : 1u);
+    const UINT patchesPerRow = (flip ? 0u : 1u) + (fill ? 0u : (visible && !flip ? 2u : 1u));
+    ULONG* out = static_cast<ULONG*>(p->pDmaBuffer);
+    auto* patch = p->pPatchLocationListOut;
+    UINT room = p->DmaSize / 4, patches = p->PatchLocationListOutSize;
+    UINT row = p->MultipassOffset & 0xFFFF;
+    for (UINT i = p->MultipassOffset >> 16; i < rects; ++i, row = 0)
     {
-        RECT d = p->SubRectCnt ? p->pDstSubRects[RectIdx] : p->DstRect;
-        LONG dx = d.left - p->DstRect.left, dy = d.top - p->DstRect.top;
-        RECT s = { p->SrcRect.left + dx, p->SrcRect.top + dy, 0, 0 };
+        const RECT d = !flip && p->SubRectCnt ? p->pDstSubRects[i] : target;
         if (d.right <= d.left || d.bottom <= d.top) continue;
-        ULONG Bytes = (ULONG)(d.right - d.left) * 4;
+        if (d.left < 0 || d.top < 0 || (UINT)d.right > width || (UINT)d.bottom > height ||
+            d.left < target.left || d.top < target.top || d.right > target.right || d.bottom > target.bottom ||
+            d.bottom - d.top > 0xFFFF || d.right - d.left > (LONG)(KMD_MAX_COPY / 4))
+            return STATUS_INVALID_PARAMETER;
 
-        for (; Row < (UINT)(d.bottom - d.top); ++Row)
+        const LONGLONG x = (LONGLONG)source.left + d.left - target.left;
+        const LONGLONG y = (LONGLONG)source.top + d.top - target.top;
+        if (!fill && (x < 0 || y < 0 || x + (d.right - d.left) > src->Desc.Width ||
+                      y + (d.bottom - d.top) > src->Desc.Height)) return STATUS_INVALID_PARAMETER;
+        if (!fill && src == dst && (x != d.left || y != d.top) &&
+            x < d.right && y < d.bottom && x + (d.right - d.left) > d.left && y + (d.bottom - d.top) > d.top)
+            return STATUS_NOT_SUPPORTED; // COPY_LINEAR is not memmove
+
+        const UINT bytes = (UINT)(d.right - d.left) * 4;
+        for (; row < (UINT)(d.bottom - d.top); ++row)
         {
-            if (Used + 7 > Room || p->PatchLocationListOutSize < 2)
+            if (room < wordsPerRow || patches < patchesPerRow)
             {
-                p->MultipassOffset = (RectIdx << 16) | Row;
-                p->pDmaBuffer = Out + Used;
+                p->MultipassOffset = (i << 16) | row;
+                p->pDmaBuffer = out;
+                p->pPatchLocationListOut = patch;
                 return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
             }
-            UINT DstOff = (UINT)(d.top + Row) * DstPitch + (UINT)d.left * 4;
-            UINT Base = Used;
-            if (p->Flags.ColorFill)
+            const UINT srcOff = fill ? 0 : ((UINT)y + row) * src->Desc.Pitch + (UINT)x * 4;
+            const UINT line = (UINT)d.top + row;
+            for (UINT pass = flip ? 1u : 0u; pass <= (visible ? 1u : 0u); ++pass)
             {
-                ULONGLONG DstAddr = ToScanout ? Gpu->ScanoutMc() + DstOff : 0;
-                Used += EmitFill(Out + Used, DstAddr, p->Color, Bytes);
-                if (!ToScanout) AddPatch(p, DXGK_PRESENT_DESTINATION_INDEX, DstOff, (Base + 1) * 4);
+                const UINT dstOff = line * (pass ? gpu.ScanoutPitch() : dst->Desc.Pitch) + (UINT)d.left * 4;
+                const ULONGLONG address = pass ? gop + dstOff : 0;
+                const UINT used = fill ? EmitFill(out, address, p->Color, bytes) : EmitCopy(out, 0, address, bytes);
+                if (!fill && !PatchPresentAddress(gpu, *p, DXGK_PRESENT_SOURCE_INDEX, srcOff, bytes, out + 3, patch))
+                    return STATUS_INVALID_PARAMETER;
+                if (!pass && !PatchPresentAddress(gpu, *p, DXGK_PRESENT_DESTINATION_INDEX, dstOff, bytes,
+                                                   out + (fill ? 1 : 5), patch)) return STATUS_INVALID_PARAMETER;
+                out += used;
             }
-            else
-            {
-                if (!SrcA) return STATUS_INVALID_PARAMETER;
-                UINT SrcOff = (UINT)(s.top + Row) * SrcA->Desc.Pitch + (UINT)s.left * 4;
-                ULONGLONG DstAddr = ToScanout ? Gpu->ScanoutMc() + DstOff : 0;
-                Used += EmitCopy(Out + Used, 0, DstAddr, Bytes);
-                AddPatch(p, DXGK_PRESENT_SOURCE_INDEX, SrcOff, (Base + 3) * 4);
-                if (!ToScanout) AddPatch(p, DXGK_PRESENT_DESTINATION_INDEX, DstOff, (Base + 5) * 4);
-            }
+            room -= wordsPerRow;
+            patches -= patchesPerRow;
         }
     }
-    p->pDmaBuffer = Out + Used;
+    p->pDmaBuffer = out;
+    p->pPatchLocationListOut = patch;
     p->MultipassOffset = 0;
     return STATUS_SUCCESS;
 }
@@ -821,7 +991,6 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_
     d.DxgkDdiControlInterrupt             = KmdControlInterrupt;
     d.DxgkDdiCreateOverlay                = KmdCreateOverlay;
     d.DxgkDdiRender                       = KmdRender;
-    d.DxgkDdiRenderKm                     = KmdRender;
     d.DxgkDdiPresent                      = KmdPresent;
 
     return DxgkInitialize(pDriverObject, pRegistryPath, &d);

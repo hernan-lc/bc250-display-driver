@@ -64,7 +64,8 @@ bc250umd.dll
 ; dxgkrnl requires a registered UMD for render-capable adapters. bc250umd.dll is a real
 ; (stub) DLL installed to System32: D3D runtimes get E_NOTIMPL and fall back to WARP.
 HKR,,UserModeDriverName,0x00010000,bc250umd.dll
-HKR,,UserModeDriverNameWow,0x00010000,bc250umd.dll
+; Remove the stale WOW registration left by earlier packages. Only x64 is built.
+HKR,,UserModeDriverNameWow,0x00000004
 
 [BC250Kmd_EventLog_Inst]
 AddReg = BC250Kmd_EventLog_Inst.AddReg

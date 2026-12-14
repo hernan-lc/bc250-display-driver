@@ -15,10 +15,78 @@
 // Color conversion takes place if the app's fullscreen backbuffer has different format.
 // Full display drivers can add more if the hardware supports them.
 D3DDDIFORMAT gBddPixelFormats[] = {
+#ifdef BC250_KMD
+    D3DDDIFMT_X8R8G8B8, // Same byte layout as the ARGB primary. Scanout ignores alpha.
+#endif
     D3DDDIFMT_A8R8G8B8
 };
 
-// TODO: Need to also check pinned modes and the path parameters, not just topology
+// The monitor recommendation and the VidPn target must describe the same signal.
+static D3DKMDT_VIDEO_SIGNAL_INFO PostSignal(const DXGK_DISPLAY_INFORMATION& Post)
+{
+    D3DKMDT_VIDEO_SIGNAL_INFO Signal = {};
+    Signal.VideoStandard = D3DKMDT_VSS_OTHER;
+    Signal.ActiveSize.cx = Post.Width;
+    Signal.ActiveSize.cy = Post.Height;
+    Signal.TotalSize = Signal.ActiveSize;
+    Signal.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+#ifdef BC250_KMD
+    // GOP exposes dimensions but no clock or blanking. Describe a nominal 60 Hz
+    // progressive surface for the scheduler. No hardware timing is changed here.
+    Signal.VSyncFreq.Numerator = 60;
+    Signal.VSyncFreq.Denominator = 1;
+    Signal.HSyncFreq.Numerator = Post.Height * Signal.VSyncFreq.Numerator;
+    Signal.HSyncFreq.Denominator = 1;
+    Signal.PixelRate = (SIZE_T)Post.Width * Signal.HSyncFreq.Numerator;
+#else
+    // KMDOD delegates scanline and VSync simulation to dxgkrnl.
+    Signal.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    Signal.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    Signal.HSyncFreq = Signal.VSyncFreq;
+    Signal.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+#endif
+    return Signal;
+}
+
+#ifdef BC250_KMD
+static UINT PrimaryStride(const DXGK_DISPLAY_INFORMATION& Post)
+{
+    // Match DescribeSurface in the KMD. The GOP destination can have a different pitch.
+    return (Post.Width * 4 + 255) & ~255u;
+}
+
+static NTSTATUS CheckFixedTarget(const DXGK_VIDPN_INTERFACE* VidPn, D3DKMDT_HVIDPN Handle,
+                                 const DXGK_DISPLAY_INFORMATION& Post, BOOLEAN RequirePinned)
+{
+    D3DKMDT_HVIDPNTARGETMODESET Set = 0;
+    const DXGK_VIDPNTARGETMODESET_INTERFACE* Modes = NULL;
+    NTSTATUS Status = VidPn->pfnAcquireTargetModeSet(Handle, 0, &Set, &Modes);
+    if (!NT_SUCCESS(Status)) return Status;
+
+    const D3DKMDT_VIDPN_TARGET_MODE* Mode = NULL;
+    Status = Modes->pfnAcquirePinnedModeInfo(Set, &Mode);
+    if (NT_SUCCESS(Status) && Mode)
+    {
+        const auto& Signal = Mode->VideoSignalInfo;
+        const auto Expected = PostSignal(Post);
+        if (Signal.ActiveSize.cx != Post.Width || Signal.ActiveSize.cy != Post.Height ||
+            Signal.ScanLineOrdering != Expected.ScanLineOrdering || !Signal.VSyncFreq.Denominator ||
+            Signal.VSyncFreq.Numerator != (ULONGLONG)Signal.VSyncFreq.Denominator * Expected.VSyncFreq.Numerator)
+        {
+            Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
+        }
+        NTSTATUS Released = Modes->pfnReleaseModeInfo(Set, Mode);
+        if (!NT_SUCCESS(Released)) Status = Released;
+    }
+    else if (NT_SUCCESS(Status) && RequirePinned)
+    {
+        Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
+    }
+    NTSTATUS Released = VidPn->pfnReleaseTargetModeSet(Handle, Set);
+    return NT_SUCCESS(Released) ? Status : Released;
+}
+#endif
+
 NTSTATUS BASIC_DISPLAY_DRIVER::IsSupportedVidPn(_Inout_ DXGKARG_ISSUPPORTEDVIDPN* pIsSupportedVidPn)
 {
     PAGED_CODE();
@@ -52,6 +120,51 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsSupportedVidPn(_Inout_ DXGKARG_ISSUPPORTEDVIDPN
         return Status;
     }
 
+#ifdef BC250_KMD
+    // A partially pinned topology is supported if the remaining fields can
+    // still be pinned to the single native, unrotated GOP path.
+    SIZE_T Paths = 0;
+    Status = pVidPnTopologyInterface->pfnGetNumPaths(hVidPnTopology, &Paths);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Paths > 1) return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+    if (Paths)
+    {
+        const D3DKMDT_VIDPN_PRESENT_PATH* Path = NULL;
+        Status = pVidPnTopologyInterface->pfnAcquireFirstPathInfo(hVidPnTopology, &Path);
+        if (!NT_SUCCESS(Status)) return Status;
+        if (!Path) return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+        const auto& Transform = Path->ContentTransformation;
+        const bool Valid = Path->VidPnSourceId == 0 && Path->VidPnTargetId == 0 &&
+            (Transform.Scaling == D3DKMDT_VPPS_UNPINNED || Transform.Scaling == D3DKMDT_VPPS_IDENTITY ||
+             Transform.Scaling == D3DKMDT_VPPS_NOTSPECIFIED || Transform.Scaling == D3DKMDT_VPPS_UNINITIALIZED) &&
+            (Transform.Rotation == D3DKMDT_VPPR_UNPINNED || Transform.Rotation == D3DKMDT_VPPR_IDENTITY ||
+             Transform.Rotation == D3DKMDT_VPPR_NOTSPECIFIED || Transform.Rotation == D3DKMDT_VPPR_UNINITIALIZED);
+        Status = pVidPnTopologyInterface->pfnReleasePathInfo(hVidPnTopology, Path);
+        if (!NT_SUCCESS(Status) || !Valid) return Status;
+
+        const auto Handle = pIsSupportedVidPn->hDesiredVidPn;
+        D3DKMDT_HVIDPNSOURCEMODESET Set = 0;
+        const DXGK_VIDPNSOURCEMODESET_INTERFACE* Modes = NULL;
+        Status = pVidPnInterface->pfnAcquireSourceModeSet(Handle, 0, &Set, &Modes);
+        if (!NT_SUCCESS(Status)) return Status;
+        const D3DKMDT_VIDPN_SOURCE_MODE* Mode = NULL;
+        Status = Modes->pfnAcquirePinnedModeInfo(Set, &Mode);
+        bool Supported = true;
+        if (NT_SUCCESS(Status) && Mode)
+        {
+            Supported = NT_SUCCESS(IsVidPnSourceModeFieldsValid(Mode));
+            Status = Modes->pfnReleaseModeInfo(Set, Mode);
+        }
+        NTSTATUS Released = pVidPnInterface->pfnReleaseSourceModeSet(Handle, Set);
+        if (!NT_SUCCESS(Released)) return Released;
+        if (!NT_SUCCESS(Status)) return Status;
+        if (!Supported) return STATUS_SUCCESS;
+
+        Status = CheckFixedTarget(pVidPnInterface, Handle, m_CurrentModes[0].DispInfo, FALSE);
+        if (Status == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE) return STATUS_SUCCESS;
+        if (!NT_SUCCESS(Status)) return Status;
+    }
+#else
     // For every source in this topology, make sure they don't have more paths than there are targets
     for (D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId = 0; SourceId < MAX_VIEWS; ++SourceId)
     {
@@ -74,6 +187,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsSupportedVidPn(_Inout_ DXGKARG_ISSUPPORTEDVIDPN
         }
     }
 
+#endif
     // All sources succeeded so this VidPn is supported
     pIsSupportedVidPn->IsVidPnSupported = TRUE;
     return STATUS_SUCCESS;
@@ -144,6 +258,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVI
 
     // Get the first path before we start looping through them
     Status = pVidPnTopologyInterface->pfnAcquireFirstPathInfo(hVidPnTopology, &pVidPnPresentPath);
+    if (Status == STATUS_GRAPHICS_DATASET_IS_EMPTY) return STATUS_SUCCESS;
     if (!NT_SUCCESS(Status))
     {
         BDD_LOG_ERROR2("pfnAcquireFirstPathInfo failed with Status = 0x%I64x, hVidPnTopology = 0x%I64x", Status, hVidPnTopology);
@@ -153,6 +268,13 @@ NTSTATUS BASIC_DISPLAY_DRIVER::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVI
     // Loop through all available paths.
     while (Status != STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET)
     {
+        if (!pVidPnPresentPath || pVidPnPresentPath->VidPnSourceId >= MAX_VIEWS ||
+            pVidPnPresentPath->VidPnTargetId >= MAX_CHILDREN)
+        {
+            Status = STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+            break;
+        }
+
         // Get the Source Mode Set interface so the pinned mode can be retrieved
         Status = pVidPnInterface->pfnAcquireSourceModeSet(pEnumCofuncModality->hConstrainingVidPn,
                                                           pVidPnPresentPath->VidPnSourceId,
@@ -351,30 +473,34 @@ NTSTATUS BASIC_DISPLAY_DRIVER::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVI
             // If the scaling is unpinned, then modify the scaling support field
             if (pVidPnPresentPath->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED)
             {
-                // Identity and centered scaling are supported, but not any stretch modes
+                // Only the display-only blitter can center smaller source modes.
                 RtlZeroMemory(&(LocalVidPnPresentPath.ContentTransformation.ScalingSupport), sizeof(D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT));
                 LocalVidPnPresentPath.ContentTransformation.ScalingSupport.Identity = 1;
+#ifndef BC250_KMD
                 LocalVidPnPresentPath.ContentTransformation.ScalingSupport.Centered = 1;
+#endif
                 SupportFieldsModified = TRUE;
             }
         } // End: SCALING
 
         // ROTATION: If this path's rotation isn't the pivot point, do work on the rotation support
-        if (!((pEnumCofuncModality->EnumPivotType != D3DKMDT_EPT_ROTATION) &&
+        if (!((pEnumCofuncModality->EnumPivotType == D3DKMDT_EPT_ROTATION) &&
               (pEnumCofuncModality->EnumPivot.VidPnSourceId == pVidPnPresentPath->VidPnSourceId) &&
               (pEnumCofuncModality->EnumPivot.VidPnTargetId == pVidPnPresentPath->VidPnTargetId)))
         {
             // If the rotation is unpinned, then modify the rotation support field
             if (pVidPnPresentPath->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED)
             {
+                RtlZeroMemory(&LocalVidPnPresentPath.ContentTransformation.RotationSupport,
+                              sizeof(LocalVidPnPresentPath.ContentTransformation.RotationSupport));
                 LocalVidPnPresentPath.ContentTransformation.RotationSupport.Identity = 1;
+#ifndef BC250_KMD
                 // Sample supports only Rotate90
                 LocalVidPnPresentPath.ContentTransformation.RotationSupport.Rotate90 = 1;
-                LocalVidPnPresentPath.ContentTransformation.RotationSupport.Rotate180 = 0;
-                LocalVidPnPresentPath.ContentTransformation.RotationSupport.Rotate270 = 0;
 
                 // Since clone is not supported, should not support path-independent rotations
                 LocalVidPnPresentPath.ContentTransformation.RotationSupport.Offset0 = 1;
+#endif
 
                 SupportFieldsModified = TRUE;
             }
@@ -394,6 +520,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVI
         // Get the next path...
         // (NOTE: This is the value of Status that will return STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET when it's time to quit the loop)
         pVidPnPresentPathTemp = pVidPnPresentPath;
+        pVidPnPresentPath = NULL;
         Status = pVidPnTopologyInterface->pfnAcquireNextPathInfo(hVidPnTopology, pVidPnPresentPathTemp, &pVidPnPresentPath);
         if (!NT_SUCCESS(Status))
         {
@@ -473,6 +600,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetVidPnSourceVisibility(_In_ CONST DXGKARG_SETVI
     BDD_ASSERT(pSetVidPnSourceVisibility != NULL);
     BDD_ASSERT((pSetVidPnSourceVisibility->VidPnSourceId < MAX_VIEWS) ||
                (pSetVidPnSourceVisibility->VidPnSourceId == D3DDDI_ID_ALL));
+    if (pSetVidPnSourceVisibility->VidPnSourceId >= MAX_VIEWS &&
+        pSetVidPnSourceVisibility->VidPnSourceId != D3DDDI_ID_ALL)
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
 
     UINT StartVidPnSourceId = (pSetVidPnSourceVisibility->VidPnSourceId == D3DDDI_ID_ALL) ? 0 : pSetVidPnSourceVisibility->VidPnSourceId;
     UINT MaxVidPnSourceId = (pSetVidPnSourceVisibility->VidPnSourceId == D3DDDI_ID_ALL) ? MAX_VIEWS : pSetVidPnSourceVisibility->VidPnSourceId + 1;
@@ -496,16 +626,22 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetVidPnSourceVisibility(_In_ CONST DXGKARG_SETVI
 }
 
 // NOTE: The value of pCommitVidPn->MonitorConnectivityChecks is ignored, since BDD is unable to recognize whether a monitor is connected or not
-// The value of pCommitVidPn->hPrimaryAllocation is also ignored, since BDD is a display only driver and does not deal with allocations
+// The scanout is always the POST framebuffer. KmdPresent copies the primary into it.
 NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST pCommitVidPn)
 {
     PAGED_CODE();
 
     BDD_ASSERT(pCommitVidPn != NULL);
-    BDD_ASSERT(pCommitVidPn->AffectedVidPnSourceId < MAX_VIEWS);
+    // A full-topology transaction affects our only source. Never index m_CurrentModes with ID_ALL.
+    static_assert(MAX_VIEWS == 1, "Full-topology commits require a single source");
+    const auto SourceId = pCommitVidPn->AffectedVidPnSourceId == D3DDDI_ID_ALL ? 0u : pCommitVidPn->AffectedVidPnSourceId;
+    if (SourceId >= MAX_VIEWS) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+    auto& Current = m_CurrentModes[SourceId];
 
     NTSTATUS                                 Status;
     SIZE_T                                   NumPaths = 0;
+    SIZE_T                                   NumPathsFromSource = 0;
+    bool                                     Unmap = true;
     D3DKMDT_HVIDPNTOPOLOGY                   hVidPnTopology = 0;
     D3DKMDT_HVIDPNSOURCEMODESET              hVidPnSourceModeSet = 0;
     CONST DXGK_VIDPN_INTERFACE*              pVidPnInterface = NULL;
@@ -548,9 +684,18 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
 
     if (NumPaths != 0)
     {
+#ifdef BC250_KMD
+        if (NumPaths != 1)
+        {
+            Status = STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+            goto CommitVidPnExit;
+        }
+        Status = CheckFixedTarget(pVidPnInterface, pCommitVidPn->hFunctionalVidPn, Current.DispInfo, TRUE);
+        if (!NT_SUCCESS(Status)) goto CommitVidPnExit;
+#endif
         // Get the Source Mode Set interface so we can get the pinned mode
         Status = pVidPnInterface->pfnAcquireSourceModeSet(pCommitVidPn->hFunctionalVidPn,
-                                                          pCommitVidPn->AffectedVidPnSourceId,
+                                                          SourceId,
                                                           &hVidPnSourceModeSet,
                                                           &pVidPnSourceModeSetInterface);
         if (!NT_SUCCESS(Status))
@@ -573,13 +718,21 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
         pPinnedVidPnSourceModeInfo = NULL;
     }
 
-    if (m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId].FrameBuffer.Ptr &&
-        !m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId].Flags.DoNotMapOrUnmap)
+#ifdef BC250_KMD
+    if (NumPaths && !pPinnedVidPnSourceModeInfo)
     {
-        Status = UnmapFrameBuffer(m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId].FrameBuffer.Ptr,
-                                  m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId].DispInfo.Pitch * m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId].DispInfo.Height);
-        m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId].FrameBuffer.Ptr = NULL;
-        m_CurrentModes[pCommitVidPn->AffectedVidPnSourceId].Flags.FrameBufferIsActive = FALSE;
+        Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        goto CommitVidPnExit;
+    }
+    // Retain the fixed mapping across mode changes. A failed validation must
+    // leave the active VidPn intact. Only a real disconnect releases it.
+    Unmap = !NumPaths;
+#endif
+    if (Unmap && Current.FrameBuffer.Ptr && !Current.Flags.DoNotMapOrUnmap)
+    {
+        Status = UnmapFrameBuffer(Current.FrameBuffer.Ptr, Current.DispInfo.Pitch * Current.DispInfo.Height);
+        Current.FrameBuffer.Ptr = NULL;
+        Current.Flags.FrameBufferIsActive = FALSE;
 
         if (!NT_SUCCESS(Status))
         {
@@ -601,8 +754,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
     }
 
     // Get the number of paths from this source so we can loop through all paths
-    SIZE_T NumPathsFromSource = 0;
-    Status = pVidPnTopologyInterface->pfnGetNumPathsFromSource(hVidPnTopology, pCommitVidPn->AffectedVidPnSourceId, &NumPathsFromSource);
+    Status = pVidPnTopologyInterface->pfnGetNumPathsFromSource(hVidPnTopology, SourceId, &NumPathsFromSource);
     if (!NT_SUCCESS(Status))
     {
         BDD_LOG_ERROR2("pfnGetNumPathsFromSource failed with Status = 0x%I64x, hVidPnTopology = 0x%I64x", Status, hVidPnTopology);
@@ -614,7 +766,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
     {
         // Get the target id for this path
         D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId = D3DDDI_ID_UNINITIALIZED;
-        Status = pVidPnTopologyInterface->pfnEnumPathTargetsFromSource(hVidPnTopology, pCommitVidPn->AffectedVidPnSourceId, PathIndex, &TargetId);
+        Status = pVidPnTopologyInterface->pfnEnumPathTargetsFromSource(hVidPnTopology, SourceId, PathIndex, &TargetId);
         if (!NT_SUCCESS(Status))
         {
             BDD_LOG_ERROR4("pfnEnumPathTargetsFromSource failed with Status = 0x%I64x, hVidPnTopology = 0x%I64x, SourceId = 0x%I64x, PathIndex = 0x%I64x",
@@ -623,7 +775,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
         }
 
         // Get the actual path info
-        Status = pVidPnTopologyInterface->pfnAcquirePathInfo(hVidPnTopology, pCommitVidPn->AffectedVidPnSourceId, TargetId, &pVidPnPresentPath);
+        Status = pVidPnTopologyInterface->pfnAcquirePathInfo(hVidPnTopology, SourceId, TargetId, &pVidPnPresentPath);
         if (!NT_SUCCESS(Status))
         {
             BDD_LOG_ERROR4("pfnAcquirePathInfo failed with Status = 0x%I64x, hVidPnTopology = 0x%I64x, SourceId = 0x%I64x, TargetId = 0x%I64x",
@@ -681,6 +833,10 @@ CommitVidPnExit:
         NT_ASSERT(NT_SUCCESS(TempStatus));
     }
 
+#ifdef BC250_KMD
+    Bc250Trace(m_pPhysicalDevice, L"KmdVidPnPaths", (ULONG)NumPaths);
+    Bc250Trace(m_pPhysicalDevice, L"KmdVidPnStatus", (ULONG)Status);
+#endif
     return Status;
 }
 
@@ -716,13 +872,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_M
     CURRENT_BDD_MODE* pCurrentBddMode = &m_CurrentModes[pPath->VidPnSourceId];
 
     NTSTATUS Status = STATUS_SUCCESS;
-    pCurrentBddMode->Scaling = pPath->ContentTransformation.Scaling;
-    pCurrentBddMode->SrcModeWidth = pSourceMode->Format.Graphics.PrimSurfSize.cx;
-    pCurrentBddMode->SrcModeHeight = pSourceMode->Format.Graphics.PrimSurfSize.cy;
-    pCurrentBddMode->Rotation = pPath->ContentTransformation.Rotation;
-
-
-    if (!pCurrentBddMode->Flags.DoNotMapOrUnmap)
+    if (!pCurrentBddMode->Flags.DoNotMapOrUnmap && !pCurrentBddMode->FrameBuffer.Ptr)
     {
         // Map the new frame buffer
         BDD_ASSERT(pCurrentBddMode->FrameBuffer.Ptr == NULL);
@@ -733,7 +883,14 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_M
 
     if (NT_SUCCESS(Status))
     {
-
+        pCurrentBddMode->Scaling = pPath->ContentTransformation.Scaling;
+        pCurrentBddMode->SrcModeWidth = pSourceMode->Format.Graphics.PrimSurfSize.cx;
+        pCurrentBddMode->SrcModeHeight = pSourceMode->Format.Graphics.PrimSurfSize.cy;
+        pCurrentBddMode->Rotation = pPath->ContentTransformation.Rotation;
+#ifdef BC250_KMD
+        // Recommitting the native mode does not imply a new desktop present.
+        if (pCurrentBddMode->Flags.FrameBufferIsActive) return STATUS_SUCCESS;
+#endif
         pCurrentBddMode->Flags.FrameBufferIsActive = TRUE;
         BlackOutScreen(pPath->VidPnSourceId);
 
@@ -767,7 +924,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsVidPnPathFieldsValid(CONST D3DKMDT_VIDPN_PRESEN
         return STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED;
     }
     else if ((pPath->ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY) &&
+#ifndef BC250_KMD
              (pPath->ContentTransformation.Scaling != D3DKMDT_VPPS_CENTERED) &&
+#endif
              (pPath->ContentTransformation.Scaling != D3DKMDT_VPPS_NOTSPECIFIED) &&
              (pPath->ContentTransformation.Scaling != D3DKMDT_VPPS_UNINITIALIZED))
     {
@@ -775,7 +934,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsVidPnPathFieldsValid(CONST D3DKMDT_VIDPN_PRESEN
         return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     }
     else if ((pPath->ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY) &&
+#ifndef BC250_KMD
              (pPath->ContentTransformation.Rotation != D3DKMDT_VPPR_ROTATE90) &&
+#endif
              (pPath->ContentTransformation.Rotation != D3DKMDT_VPPR_NOTSPECIFIED) &&
              (pPath->ContentTransformation.Rotation != D3DKMDT_VPPR_UNINITIALIZED))
     {
@@ -783,6 +944,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsVidPnPathFieldsValid(CONST D3DKMDT_VIDPN_PRESEN
         return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     }
     else if ((pPath->VidPnTargetColorBasis != D3DKMDT_CB_SCRGB) &&
+#ifdef BC250_KMD
+             (pPath->VidPnTargetColorBasis != D3DKMDT_CB_SRGB) &&
+#endif
              (pPath->VidPnTargetColorBasis != D3DKMDT_CB_UNINITIALIZED))
     {
         BDD_LOG_ERROR1("pPath has a non-linear RGB color basis (0x%I64x)", pPath->VidPnTargetColorBasis);
@@ -804,6 +968,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsVidPnSourceModeFieldsValid(CONST D3DKMDT_VIDPN_
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
     else if ((pSourceMode->Format.Graphics.ColorBasis != D3DKMDT_CB_SCRGB) &&
+#ifdef BC250_KMD
+             (pSourceMode->Format.Graphics.ColorBasis != D3DKMDT_CB_SRGB) &&
+#endif
              (pSourceMode->Format.Graphics.ColorBasis != D3DKMDT_CB_UNINITIALIZED))
     {
         BDD_LOG_ERROR1("pSourceMode has a non-linear RGB color basis (0x%I64x)", pSourceMode->Format.Graphics.ColorBasis);
@@ -816,6 +983,14 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsVidPnSourceModeFieldsValid(CONST D3DKMDT_VIDPN_
     }
     else
     {
+#ifdef BC250_KMD
+        const auto& Format = pSourceMode->Format.Graphics;
+        const auto& Post = m_CurrentModes[0].DispInfo;
+        if (Format.PrimSurfSize.cx != Post.Width || Format.PrimSurfSize.cy != Post.Height ||
+            Format.VisibleRegionSize.cx != Post.Width || Format.VisibleRegionSize.cy != Post.Height ||
+            Format.Stride != PrimaryStride(Post))
+            return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+#endif
         for (UINT PelFmtIdx = 0; PelFmtIdx < ARRAYSIZE(gBddPixelFormats); ++PelFmtIdx)
         {
             if (pSourceMode->Format.Graphics.PixelFormat == gBddPixelFormats[PelFmtIdx])
@@ -831,7 +1006,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsVidPnSourceModeFieldsValid(CONST D3DKMDT_VIDPN_
 
 
 
-// Add more mode from the table.
+#ifndef BC250_KMD
+// The display-only blitter can center modes smaller than the GOP surface.
 struct SampleSourceMode
 {
     UINT ModeWidth;
@@ -841,6 +1017,7 @@ struct SampleSourceMode
 // The driver will advertise all modes that fit within the actual required mode (see AddSingleSourceMode below)
 const static SampleSourceMode C_SampleSourceMode[] = {{800,600},{1024,768},{1152,864},{1280,800},{1280,1024},{1400,1050},{1600,1200},{1680,1050},{1920,1200}};
 const static UINT C_SampleSourceModeMax = sizeof(C_SampleSourceMode)/sizeof(C_SampleSourceMode[0]);
+#endif
 
 NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INTERFACE* pVidPnSourceModeSetInterface,
                                                    D3DKMDT_HVIDPNSOURCEMODESET hVidPnSourceModeSet,
@@ -868,7 +1045,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMO
         pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cx = m_CurrentModes[SourceId].DispInfo.Width;
         pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cy = m_CurrentModes[SourceId].DispInfo.Height;
         pVidPnSourceModeInfo->Format.Graphics.VisibleRegionSize = pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize;
+#ifdef BC250_KMD
+        pVidPnSourceModeInfo->Format.Graphics.Stride = PrimaryStride(m_CurrentModes[SourceId].DispInfo);
+#else
         pVidPnSourceModeInfo->Format.Graphics.Stride = m_CurrentModes[SourceId].DispInfo.Pitch;
+#endif
         pVidPnSourceModeInfo->Format.Graphics.PixelFormat = gBddPixelFormats[PelFmtIdx];
         pVidPnSourceModeInfo->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
         pVidPnSourceModeInfo->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -890,6 +1071,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMO
         }
     }
 
+#ifndef BC250_KMD
     UINT WidthMax = m_CurrentModes[SourceId].DispInfo.Width;
     UINT HeightMax = m_CurrentModes[SourceId].DispInfo.Height;
 
@@ -956,6 +1138,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMO
             }
         }
     }
+#endif
 
 
     return STATUS_SUCCESS;
@@ -979,17 +1162,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMO
         return Status;
     }
 
-    pVidPnTargetModeInfo->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
     UNREFERENCED_PARAMETER(pVidPnPinnedSourceModeInfo);
-    pVidPnTargetModeInfo->VideoSignalInfo.TotalSize.cx = m_CurrentModes[SourceId].DispInfo.Width;
-    pVidPnTargetModeInfo->VideoSignalInfo.TotalSize.cy = m_CurrentModes[SourceId].DispInfo.Height;
-    pVidPnTargetModeInfo->VideoSignalInfo.ActiveSize = pVidPnTargetModeInfo->VideoSignalInfo.TotalSize;
-    pVidPnTargetModeInfo->VideoSignalInfo.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pVidPnTargetModeInfo->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pVidPnTargetModeInfo->VideoSignalInfo.HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pVidPnTargetModeInfo->VideoSignalInfo.HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pVidPnTargetModeInfo->VideoSignalInfo.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pVidPnTargetModeInfo->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+    pVidPnTargetModeInfo->VideoSignalInfo = PostSignal(m_CurrentModes[SourceId].DispInfo);
     // We add this as PREFERRED since it is the only supported target
     pVidPnTargetModeInfo->Preference = D3DKMDT_MP_PREFERRED;
 
@@ -1034,17 +1208,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMEND
 
     D3DDDI_VIDEO_PRESENT_SOURCE_ID CorrespondingSourceId = FindSourceForTarget(pRecommendMonitorModes->VideoPresentTargetId, TRUE);
 
-    // Since we don't know the real monitor timing information, just use the current display mode (from the POST device) with unknown frequencies
-    pMonitorSourceMode->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
-    pMonitorSourceMode->VideoSignalInfo.TotalSize.cx = m_CurrentModes[CorrespondingSourceId].DispInfo.Width;
-    pMonitorSourceMode->VideoSignalInfo.TotalSize.cy = m_CurrentModes[CorrespondingSourceId].DispInfo.Height;
-    pMonitorSourceMode->VideoSignalInfo.ActiveSize = pMonitorSourceMode->VideoSignalInfo.TotalSize;
-    pMonitorSourceMode->VideoSignalInfo.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pMonitorSourceMode->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pMonitorSourceMode->VideoSignalInfo.HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pMonitorSourceMode->VideoSignalInfo.HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pMonitorSourceMode->VideoSignalInfo.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    pMonitorSourceMode->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+    pMonitorSourceMode->VideoSignalInfo = PostSignal(m_CurrentModes[CorrespondingSourceId].DispInfo);
 
     // We set the preference to PREFERRED since this is the only supported mode
     pMonitorSourceMode->Origin = D3DKMDT_MCO_DRIVER;
