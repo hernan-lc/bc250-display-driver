@@ -27,6 +27,24 @@ Register offsets and init sequences are taken from the Linux `amdgpu` driver (MI
 
 Details, test sequence and risks: [docs/ROADMAP.md](docs/ROADMAP.md).
 
+### Test the installed display-only driver
+
+On a `1002:13FE` with BC250Display running, use [Probar-BC250.cmd](Probar-BC250.cmd)
+to check the GPU copy engine without installing anything. The launcher uses
+the Release tools and the local `firmware\cyan_skillfish2_sdma.bin`. For a
+read-only check run `.\scripts\test-gpu.ps1 -WhatIf` in 64-bit PowerShell.
+
+Save your work and close other GPU tools before the live test. Firmware
+initialization can hang the board. The test needs administrator rights and
+temporarily enables raw driver commands for all local clients. It initializes
+GART and the PSP, starts SDMA and verifies two 256-byte blocks outside the
+framebuffer. It stops SDMA and turns developer mode off afterwards. GART,
+the scratch mapping and PSP resources remain initialized until driver stop.
+The test does not install a driver, change boot settings or restart Windows.
+
+The test succeeded on this board at 1920×1080. A pass verifies GPU memory
+operations only. The Windows desktop still uses the display-only driver.
+
 ### Current state (2026-12-14)
 
 **Use BC250Display for the desktop.** The BC-250 on Windows build 26100 was still bound
@@ -114,8 +132,9 @@ To go back to the Microsoft Basic Display Adapter:
 - **Code 32 after a KMD trial** with a previously installed display-only package.
   Check `.\scripts\restore-display.ps1 -WhatIf` first. Run the same script without
   `-WhatIf` as Administrator to restore that package without forcing a reboot.
-- **Code 43**: there was no POST/GOP framebuffer. Make sure the firmware boots in UEFI mode with video
-  output on the BC-250.
+- **Code 43**. Check POST width, the adapter query trace and DxgKrnl event 549.
+  On this board the KMD acquired the framebuffer and still failed with a
+  revision mismatch. See the [diagnostic notes](docs/BOOT-RECOVERY.md).
 - **Black screen after a KMD trial**. In Safe Mode try `scripts\restore-display.ps1`
   if the staged display-only package is intact. See [the recovery guide](docs/BOOT-RECOVERY.md)
   if Windows cannot start.

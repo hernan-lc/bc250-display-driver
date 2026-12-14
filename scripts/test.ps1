@@ -17,7 +17,8 @@ $lib = "$root\packages\Microsoft.Windows.SDK.CPP.x64.10.0.26100.6584\c"
 $out = "$root\x64\tests"
 New-Item -ItemType Directory -Force $out | Out-Null
 
-function Invoke-DriverTest([string]$Source, [string]$Name, [switch]$KernelHeaders, [switch]$Kmd) {
+function Invoke-DriverTest([string]$Source, [string]$Name, [switch]$KernelHeaders, [switch]$Kmd, [switch]$C17) {
+    $extension = 'cpp'
     $options = @('/nologo', '/W4', '/WX', '/O1', '/MT', '/Gy', "/I$root\src")
     $env:INCLUDE = "$vc\include;$sdk\ucrt;$sdk\shared;$sdk\um"
     if ($KernelHeaders) {
@@ -25,11 +26,14 @@ function Invoke-DriverTest([string]$Source, [string]$Name, [switch]$KernelHeader
         $options += @('/Gz', '/GR-', '/Zp8', '/Zc:wchar_t-', '/wd4603', '/wd4627', '/wd4986', '/wd4987',
                       '/D_WIN64', '/D_AMD64_', '/DAMD64', '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00',
                       '/DWINNT=1', '/DNTDDI_VERSION=0xA000010', "/FI$sdk\shared\warning.h")
+    } elseif ($C17) {
+        $extension = 'c'
+        $options += '/std:c17'
     } else {
         $options += '/EHsc'
     }
     if ($Kmd) { $options += '/DBC250_KMD' }
-    & $cl @options "$root\tests\$Source.cpp" "/Fo$out\$Name.obj" "/Fe$out\$Name.exe" /link /OPT:REF
+    & $cl @options "$root\tests\$Source.$extension" "/Fo$out\$Name.obj" "/Fe$out\$Name.exe" /link /OPT:REF
     if ($LASTEXITCODE) { throw "Compilation failed for $Name" }
     & "$out\$Name.exe"
     if ($LASTEXITCODE) { throw "$Name failed at line or exit code $LASTEXITCODE" }
@@ -43,6 +47,7 @@ try {
     Invoke-DriverTest vidpn kmd-vidpn -KernelHeaders -Kmd
     Invoke-DriverTest kmd_packets kmd-packets
     Invoke-DriverTest kmd_client kmd-client
+    Invoke-DriverTest smoke smoke -C17
     Invoke-DriverTest kmd kmd -KernelHeaders -Kmd
     & "$root\tests\display-guard.ps1"
     & "$root\tests\display-mode.ps1"

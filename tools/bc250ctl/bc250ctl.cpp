@@ -9,6 +9,8 @@
 //   bc250ctl ih-init                      M2 (dev): enable IH ring
 //   bc250ctl ih-status                    M2: interrupt counters
 //   bc250ctl sdma-start <sdma.bin>        M4 (dev): upload SDMA0 firmware and start the ring
+//   bc250ctl probe-check                  read-only prerequisites for scripts/test-gpu.ps1
+//   bc250ctl probe-start <sdma.bin>       GART, PSP firmware and SDMA0 only
 //   bc250ctl sdma-test                    M4 (dev): VRAM write, GART write, fence, trap
 //   bc250ctl selftest <sdma.bin>          M2+M3+M4 in order
 //   bc250ctl submit-test                  M5 (dev): CPU-built indirect buffer executed by SDMA, fence\n//   bc250ctl fill-rect x y w h rrggbb     M5 (dev): GPU draws a rectangle into the scanout buffer\n//   bc250ctl cp-start <fwdir>             M4b (dev): RLC + CP graphics ring (rlc/pfp/me/ce firmware)
@@ -197,6 +199,52 @@ static int CmdSdmaStart(const char* Path)
     return Run(NewEsc(BC250_CMD_SDMA_START), "sdma-start");
 }
 
+// The display-only v2 escape ABI reads DeveloperMode for each call. Check the
+// engine state both before the short diagnostic window and inside it.
+static int CmdProbe(const char* firmware)
+{
+    BC250_ESCAPE info = {};
+    info.Header.Command = BC250_CMD_GET_INFO;
+    if (!Escape(g_Adapter, info) || info.Header.Status != BC250_OK) return 1;
+    const BC250_INFO& i = info.u.Info;
+    constexpr bc_u64 mib = 1ull << 20;
+    if (i.VendorId != 0x1002 || i.DeviceId != 0x13fe || !i.MmioMapped ||
+        !i.Vram.PhysAddr || i.Vram.Length < 76 * mib || i.VramSizeMb < 76 ||
+        !i.GcFbStart || i.GcFbEnd <= i.GcFbStart || i.GcFbEnd - i.GcFbStart < 76 * mib - 1 ||
+        i.MmFbStart != i.GcFbStart || i.MmFbEnd != i.GcFbEnd ||
+        !i.FramebufferSize || i.FramebufferSize > 64 * mib || i.FramebufferPhys < i.Vram.PhysAddr ||
+        i.FramebufferPhys - i.Vram.PhysAddr > 64 * mib - i.FramebufferSize)
+    {
+        fprintf(stderr, "Unexpected BC-250 memory layout. Cannot isolate scratch and firmware from the display.\n");
+        return 2;
+    }
+    if (!!i.DeveloperMode != (firmware != nullptr) || i.IhReady || i.SdmaReady || i.CpReady ||
+        !(i.SdmaF32Cntl & 1) || i.SdmaF32Cntl == 0xffffffff || (i.GrbmStatus & 0x80000000) ||
+        (i.GartReady && (i.ScratchSize != 8 * mib || i.ScratchMc != i.GcFbStart + 64 * mib)))
+    {
+        fprintf(stderr, "Unexpected developer mode, scratch mapping or active GPU engine. Probe cancelled.\n");
+        return 2;
+    }
+    if (!firmware)
+    {
+        puts("BC250_PROBE_V1  1002:13FE, engines idle, framebuffer clear of scratch, developer mode off");
+        return 0;
+    }
+
+    if (UploadFw(firmware, BC250_FW_SDMA0)) return 2;
+    if (!i.GartReady && Run(NewEsc(BC250_CMD_GART_INIT), "gart-init")) return 2;
+    BC250_ESCAPE psp = {};
+    psp.Header.Command = BC250_CMD_PSP_LOAD;
+    if (Run(&psp, "psp-load") || psp.u.Test.Step != 100 || psp.u.Test.TrapsBefore != (1u << BC250_FW_SDMA0))
+    {
+        fprintf(stderr, "Unexpected PSP result, step %u, firmware mask %X\n", psp.u.Test.Step, psp.u.Test.TrapsBefore);
+        return 2;
+    }
+    // The existing upload remains in the driver. A polled fence needs no IH
+    // ring, GART test page, compute queue or graphics command processor.
+    return Run(NewEsc(BC250_CMD_SDMA_START), "sdma-start");
+}
+
 static int CmdCpStart(const char* Dir)
 {
     static const struct { const char* Name; bc_u32 Engine; } Files[] = {
@@ -306,6 +354,7 @@ static int CmdDevMode(bool On)
 static void Usage()
 {
     puts("bc250ctl info | read <reg> | write <reg> <val> | smu <msg> [arg] | gart-init | ih-init | ih-status\n"
+         "         probe-check | probe-start <cyan_skillfish2_sdma.bin> (use scripts/test-gpu.ps1)\n"
          "         sdma-start <cyan_skillfish2_sdma.bin> | sdma-test | submit-test | fill-rect <x> <y> <w> <h> <rrggbb>\n"
          "         selftest <sdma.bin> | cp-start <fwdir> | cp-test | fulltest <fwdir> | stop | devmode on|off");
 }
@@ -319,6 +368,8 @@ int main(int argc, char** argv)
     if (!FindAdapter()) { fprintf(stderr, "BC250Display adapter not found (is the driver installed?)\n"); return 1; }
 
     if (!_stricmp(c, "info")) return CmdInfo();
+    if (!_stricmp(c, "probe-check") && argc == 2) return CmdProbe(nullptr);
+    if (!_stricmp(c, "probe-start") && argc == 3) return CmdProbe(argv[2]);
     if (!_stricmp(c, "ih-status")) return CmdIhStatus();
     if (!_stricmp(c, "gart-init")) return Run(NewEsc(BC250_CMD_GART_INIT), "gart-init");
     if (!_stricmp(c, "ih-init")) return Run(NewEsc(BC250_CMD_IH_INIT), "ih-init");

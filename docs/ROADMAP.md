@@ -47,7 +47,18 @@ and exclude overlapping copies. See Microsoft's
 and [presentation capabilities](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_presentationcaps).
 The KMD now records which stop callback ran to distinguish an ordinary stop
 from a [POST handoff](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_stop_device_and_release_post_display_ownership).
-The cause of Code 43 and reliable hot recovery remain open.
+The corresponding DxgKrnl event 549 reported `0xC0000059` (revision mismatch).
+The specific rejected field and reliable hot recovery remain open. The new
+driver registers `DxgkDdiRenderKm` separately and rejects GDI command buffers
+without routing them to the private SDMA/PM4 parser. Windows [validates the
+mandatory features of a WDDM 1.2 driver](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/wddm-v1-2-driver-enforcement).
+Registering this callback alone does not provide GDI acceleration.
+
+The KMD now reads the firmware files and fixes the node count during
+`StartDevice`. It waits for VidMm's first valid segment descriptor array
+before programming GART, interrupts, PSP and command rings. A failure after
+the two recorded capability queries therefore skips those hardware writes.
+This sequence is covered by a host test. Live KMD acceptance is still pending.
 
 The updated KMD handles the x64-only query and both segment descriptor layouts.
 It uses WDDM contexts for the two engines, validates and relocates supported
@@ -79,6 +90,25 @@ requires additional features including DirectFlip and per-engine timeout recover
   initialization path and can work on this board independently of those failures.
 
 ## Test sequence on the BC-250
+
+With the signed display-only driver already working, use the bounded test
+first. The Release binaries and Cyan Skillfish SDMA firmware must be present.
+
+```powershell
+.\scripts\test-gpu.ps1 -WhatIf
+.\scripts\test-gpu.ps1            # Administrator, may hang during firmware startup
+```
+
+On 2026-12-14, two live runs on the `13FE` board reported fences 1 and 2
+in 6 µs each. The first used pattern `250F00D0` and the second used
+`250F00D1` with the existing GART mapping. Both 256-byte blocks contained
+the expected new pattern each time. The test did not
+start IH, CP or MEC, map a system test page, or draw on the screen. After
+the test SDMA was halted, developer mode was off and the desktop still
+reported 1920×1080, PnP code 0. The measured interval covers submission
+through fence completion, excluding setup and readback.
+
+### Extended bring-up for driver development
 
 ```powershell
 .\scripts\build.ps1
