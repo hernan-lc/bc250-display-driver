@@ -55,14 +55,48 @@ try {
             if ($video.ConfigManagerErrorCode -ne 0 -or -not $video.CurrentHorizontalResolution -or -not $video.CurrentVerticalResolution) {
                 $reason = 'No active display mode on the BC-250'
             }
-            $events = Get-WinEvent -FilterHashtable @{
-                LogName = 'Microsoft-Windows-DxgKrnl-Admin'
-                Id = 549
-                StartTime = $since
-            } -ErrorAction SilentlyContinue
-            if ($events | Where-Object { $_.ToXml() -match 'BC250Kmd|VEN_1002&amp;DEV_(13FE|143F)' }) {
-                $reason = 'DxgKrnl event 549 on the BC-250'
+        }
+
+        # Read the diagnostic even when PnP already reported Code 43. On build
+        # 26100 the event has a numeric vendor, status and reason but no name.
+        $events = Get-WinEvent -FilterHashtable @{
+            LogName = 'Microsoft-Windows-DxgKrnl-Admin'
+            Id = 549
+            StartTime = $since
+        } -ErrorAction SilentlyContinue
+        $amd = $null
+        foreach ($record in $events) {
+            if ($record.Id -ne 549 -or $record.TimeCreated -lt $since) { continue }
+            $xml = $record.ToXml() -as [xml]
+            if (-not $xml.Event.EventData) { continue }
+            $fields = @{}
+            foreach ($data in $xml.Event.EventData.ChildNodes) {
+                if ($data.Name) { $fields[$data.Name] = $data.InnerText }
             }
+            $status = $fields.Status -as [uint32]
+            $failure = $fields.FailureReason -as [uint32]
+            if ($fields.GraphicsVendorId -and ($fields.GraphicsVendorId -as [uint32]) -ne 4098) { continue }
+            $payload = $xml.Event.EventData.ChildNodes.InnerText -join ' '
+            if ($payload -match '(PCI\\VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4}[^\s\\]*\\[A-Z0-9&]+)') {
+                if ($Matches[1] -ne $state.InstanceId) { continue }
+            } elseif ($payload -match '(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4})') {
+                if ($state.InstanceId -notlike "*$($Matches[1])&*") { continue }
+            } elseif ($payload -notmatch '\bBC250Kmd\b') {
+                # A vendor-only startup failure is ambiguous with two AMD
+                # displays. Include failed devnodes in the inventory.
+                if (($fields.GraphicsVendorId -as [uint32]) -ne 4098 -or $failure -ne 3 -or
+                    $status -lt 2147483648 -or $fields.GraphicsDeviceId -or $fields.DeviceId) { continue }
+                if ($null -eq $amd) {
+                    $amd = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display' AND Present=TRUE" -OperationTimeoutSec 3 -ErrorAction SilentlyContinue |
+                        Where-Object DeviceID -Like 'PCI\VEN_1002&*')
+                }
+                if ($amd.Count -ne 1 -or $amd[0].DeviceID -ne $state.InstanceId) { continue }
+            }
+            if ($reason) { $reason += '. ' }
+            $reason += 'DxgKrnl event 549 on the BC-250'
+            if ($fields.Status -and $null -ne $status) { $reason += ' Status=0x{0:X8}' -f $status }
+            if ($fields.FailureReason -and $null -ne $failure) { $reason += " FailureReason=$failure" }
+            break
         }
         if ($reason) {
             if ((Get-Bc250Fallback).Inf -ne $state.FallbackInf) {

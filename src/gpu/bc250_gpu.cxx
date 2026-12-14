@@ -260,6 +260,8 @@ void BC250_GPU::Stop()
     KmdControlVsync(FALSE); // wait for timer callbacks before releasing dxgkrnl resources
 #endif
     ExAcquireFastMutex(&m_Lock);
+    m_KmdStartStatus = STATUS_DEVICE_NOT_READY;
+    m_KmdHasCp = FALSE;
     KmdHalt(); // stop both engines and their completion interrupts
     if (m_IhReady) IhDisable();
     if (m_TestPage)
@@ -1138,10 +1140,12 @@ ULONGLONG BC250_GPU::ScanoutMc() const
     return m_FbStart + offset;
 }
 
-NTSTATUS BC250_GPU::KmdBringUp()
+NTSTATUS BC250_GPU::KmdPrepare()
 {
     PAGED_CODE();
     m_KmdStep = 1;
+    m_KmdStartStatus = STATUS_DEVICE_NOT_READY;
+    m_KmdHasCp = FALSE;
     if (!m_Mmio || !m_Msi || !ScanoutMc() || !VramSegmentSize()) return STATUS_DEVICE_NOT_READY;
 #ifdef BC250_KMD
     RtlZeroMemory(Fences, sizeof(Fences));
@@ -1150,22 +1154,65 @@ NTSTATUS BC250_GPU::KmdBringUp()
     m_KmdStep = 2;
     NTSTATUS St = LoadFirmwareFile(L"cyan_skillfish2_sdma.bin", BC250_FW_SDMA0);   // file I/O at PASSIVE, outside the lock
     if (!NT_SUCCESS(St)) return St;
-    // graphics ring is optional: only if all four CP images are present
+    // Advertise the graphics ring only for a complete firmware set. Don't
+    // feed an incomplete set of optional images to the PSP on SDMA-only boots.
     BOOLEAN HaveCp = NT_SUCCESS(LoadFirmwareFile(L"cyan_skillfish2_rlc.bin", BC250_FW_RLC)) &&
                      NT_SUCCESS(LoadFirmwareFile(L"cyan_skillfish2_pfp.bin", BC250_FW_PFP)) &&
                      NT_SUCCESS(LoadFirmwareFile(L"cyan_skillfish2_me.bin",  BC250_FW_ME)) &&
                      NT_SUCCESS(LoadFirmwareFile(L"cyan_skillfish2_ce.bin",  BC250_FW_CE)) &&
                      NT_SUCCESS(LoadFirmwareFile(L"cyan_skillfish2_mec.bin", BC250_FW_MEC));   // the gfx CP needs the MEC loaded too
+    if (!HaveCp)
+    {
+        for (ULONG i = BC250_FW_RLC; i < BC250_FW_COUNT; ++i)
+        {
+            if (m_FwCp[i]) ExFreePoolWithTag(m_FwCp[i], BC250_TAG);
+            m_FwCp[i] = NULL;
+            m_FwCpSize[i] = 0;
+        }
+    }
+    m_KmdHasCp = HaveCp;
     m_KmdStep = HaveCp ? 4 : 3;
+    m_KmdStartStatus = STATUS_PENDING;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS BC250_GPU::KmdBringUp()
+{
+    PAGED_CODE();
+    // VidMm can repeat segment queries. Never reset a running engine or
+    // replay a partially failed bring-up on a second descriptor request.
     ExAcquireFastMutex(&m_Lock);
-    St = GartInit();
+    if (m_KmdStartStatus != STATUS_PENDING)
+    {
+        const NTSTATUS cached = m_KmdStep ? m_KmdStartStatus : STATUS_DEVICE_NOT_READY;
+        ExReleaseFastMutex(&m_Lock);
+        return cached;
+    }
+    NTSTATUS St = GartInit();
     if (NT_SUCCESS(St)) { m_KmdStep = 5; St = IhInit(); }
     if (NT_SUCCESS(St)) { m_KmdStep = 6; BC250_TEST Psp; St = PspLoadAll(&Psp); }   // also loads CP firmware when present
     if (NT_SUCCESS(St)) { m_KmdStep = 7; St = SdmaStart(); }
-    if (NT_SUCCESS(St)) m_KmdStep = 8;
-    if (NT_SUCCESS(St) && HaveCp && NT_SUCCESS(CpStart()))
-        Rmw(BC250_CP_INT_CNTL_RING0, 0, BC250_CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK);   // EOP interrupts
-    if (NT_SUCCESS(St)) { ScrWrite(BC250_SCR_FENCE, 0); ScrWrite(BC250_SCR_CP_FENCE, 0); HdpFlush(); m_KmdMode = TRUE; }
+    if (NT_SUCCESS(St) && m_KmdHasCp)
+    {
+        m_KmdStep = 8;
+        St = CpStart();
+        if (NT_SUCCESS(St))
+            Rmw(BC250_CP_INT_CNTL_RING0, 0, BC250_CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK);
+    }
+    if (NT_SUCCESS(St))
+    {
+        ScrWrite(BC250_SCR_FENCE, 0);
+        ScrWrite(BC250_SCR_CP_FENCE, 0);
+        HdpFlush();
+        m_KmdStep = 9;
+        m_KmdMode = TRUE;
+    }
+    else
+    {
+        KmdHalt();
+        if (m_IhReady) IhDisable();
+    }
+    m_KmdStartStatus = St;
     ExReleaseFastMutex(&m_Lock);
     return St;
 }
@@ -1185,6 +1232,7 @@ VOID BC250_GPU::KmdHalt()
 NTSTATUS BC250_GPU::KmdRestart()
 {
     PAGED_CODE();
+    if (m_KmdStartStatus != STATUS_SUCCESS || !m_GartReady || !m_IhReady) return STATUS_DEVICE_NOT_READY;
     NTSTATUS status = SdmaStart();
     if (NT_SUCCESS(status) && m_CpReady)
     {

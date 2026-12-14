@@ -40,6 +40,14 @@ powered the machine off and on did Windows confirm 1920×1080 and code 0.
 The failed package and its trial certificate were subsequently removed.
 Keep BC250Display active on this board.
 
+The DxgKrnl admin log recorded event 549 at the same startup attempt.
+Its XML identified AMD by `GraphicsVendorId=4098` and recorded
+`FailureReason=3` with `Status=3221225561`. This is
+[`0xC0000059 STATUS_REVISION_MISMATCH`](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55).
+The event does not identify the mismatched field. The guard now considers this
+numeric form only when a single connected AMD display matches the guarded
+device and the attempted INF. It retains the diagnostic alongside any PnP error.
+
 ## If the display stays black
 
 Try Safe Mode and the staged recovery above. If you cannot reach Windows, the
@@ -80,6 +88,9 @@ a failed boot or a black image with a valid mode.
 | `Start=4` on `BC250Display` | SYSTEM hive | fallback driver disabled |
 | `NOVGA` in `SystemStartOptions` | SYSTEM hive | Recorded on the working GOP desktop too. Check the live adapter binding separately. |
 | `KmdQueryFailType=47` and `0xC00000BB` | display class key | older KMD rejected a four-byte 64-bit capabilities query |
+| `KmdPrepare` | display class key | resource and firmware file checks before engine startup |
+| `KmdBringUp=0x103` | display class key | engine startup pending, check `KmdPrepare` and the segment queries |
+| `KmdBringUp=0` and `KmdBringUpStep=9` | display class key | both required and configured optional engines initialized in the revised KMD |
 | `KmdVidPnPaths` and `KmdVidPnStatus` | display class key | path count and result of the latest recorded KMD mode commit |
 | `KmdStopPath` | display class key | 0 for no recorded stop, 1 for ordinary stop, 2 for POST ownership release |
 | `KmdPostWidth` and `KmdReleaseWidth` | display class key | KMD framebuffer widths at acquisition and handoff. Interpret the release value only for stop path 2. |

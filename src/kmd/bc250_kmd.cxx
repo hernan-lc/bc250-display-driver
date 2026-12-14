@@ -68,12 +68,15 @@ NTSTATUS KmdStartDevice(_In_ VOID* pCtx, _In_ DXGK_START_INFO* pStartInfo, _In_ 
     NTSTATUS St = BddDdiStartDevice(pCtx, pStartInfo, pDxgk, pViews, pChildren);
     if (!NT_SUCCESS(St)) return St;
     Bc250Trace(Adapter(pCtx)->Pdo(), L"KmdStartStep", 1);
-    St = Adapter(pCtx)->Gpu()->KmdBringUp();
-    Bc250Trace(Adapter(pCtx)->Pdo(), L"KmdBringUp", (ULONG)St);
-    Bc250Trace(Adapter(pCtx)->Pdo(), L"KmdBringUpStep", Adapter(pCtx)->Gpu()->KmdLastStep());
+    // A rejected interface on build 26100 never got beyond caps 1 and 47.
+    // Do not reset the PSP, program VMID0 or start a ring on that path.
+    St = adapter->Gpu()->KmdPrepare();
+    Bc250Trace(adapter->Pdo(), L"KmdPrepare", (ULONG)St);
+    Bc250Trace(adapter->Pdo(), L"KmdBringUp", (ULONG)STATUS_PENDING);
+    Bc250Trace(adapter->Pdo(), L"KmdBringUpStep", adapter->Gpu()->KmdLastStep());
     if (!NT_SUCCESS(St))
     {
-        BDD_LOG_ERROR1("BC250Kmd: GPU bring-up failed 0x%I64x", St);
+        BDD_LOG_ERROR1("BC250Kmd: GPU preparation failed 0x%I64x", St);
         BddDdiStopDevice(pCtx);
     }
     return St;
@@ -86,13 +89,18 @@ NTSTATUS KmdStartDevice(_In_ VOID* pCtx, _In_ DXGK_START_INFO* pStartInfo, _In_ 
 // QUERYSEGMENT and QUERYSEGMENT3 have distinct descriptor layouts. In particular,
 // Flags moved from the end to the beginning of the descriptor in WDDM 1.2.
 template<class T>
-static NTSTATUS QuerySegments(BC250_GPU* gpu, const DXGKARG_QUERYADAPTERINFO* p)
+static NTSTATUS QuerySegments(BASIC_DISPLAY_DRIVER* adapter, const DXGKARG_QUERYADAPTERINFO* p)
 {
     if (p->OutputDataSize < sizeof(T)) return STATUS_BUFFER_TOO_SMALL;
+    auto* gpu = adapter->Gpu();
     T* out = static_cast<T*>(p->pOutputData);
     if (out->pSegmentDescriptor)
     {
         if (out->NbSegment < 2) return STATUS_BUFFER_TOO_SMALL;
+        const NTSTATUS status = gpu->KmdBringUp();
+        Bc250Trace(adapter->Pdo(), L"KmdBringUp", (ULONG)status);
+        Bc250Trace(adapter->Pdo(), L"KmdBringUpStep", gpu->KmdLastStep());
+        if (!NT_SUCCESS(status)) return status;
         RtlZeroMemory(out->pSegmentDescriptor, 2 * sizeof(*out->pSegmentDescriptor));
         auto& vram = out->pSegmentDescriptor[BC250_KMD_SEGMENT_VRAM - 1];
         vram.BaseAddress.QuadPart = gpu->VramSegmentMc();
@@ -160,7 +168,7 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
         c->SchedulingCaps.MultiEngineAware = 1;
         c->SchedulingCaps.VSyncPowerSaveAware = 1;
         c->MemoryManagementCaps.PagingNode = 0;
-        c->GpuEngineTopology.NbAsymetricProcessingNodes = Gpu->KmdCpReady() ? 2 : 1;   // 0 = SDMA, 1 = CP graphics
+        c->GpuEngineTopology.NbAsymetricProcessingNodes = Gpu->KmdNodeCount();
         // WIN8 callback table for POST ownership, legacy render caps. A full
         // WDDM 1.2 declaration also requires DirectFlip, GDI and per-engine TDR.
         c->WDDMVersion = KmdVersion;
@@ -169,9 +177,9 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
     }
 
     case DXGKQAITYPE_QUERYSEGMENT:
-        return QuerySegments<DXGK_QUERYSEGMENTOUT>(Gpu, p);
+        return QuerySegments<DXGK_QUERYSEGMENTOUT>(Adapter(hAdapter), p);
     case DXGKQAITYPE_QUERYSEGMENT3:
-        return QuerySegments<DXGK_QUERYSEGMENTOUT3>(Gpu, p);
+        return QuerySegments<DXGK_QUERYSEGMENTOUT3>(Adapter(hAdapter), p);
 
     case DXGKQAITYPE_UMDRIVERPRIVATE:
     {
@@ -187,7 +195,7 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
         i->ApertureSize = Gpu->ApertureSize();
         i->ScanoutMc = Gpu->ScanoutMc();
         i->ScanoutPitch = Gpu->ScanoutPitch();
-        i->Engines = Gpu->KmdCpReady() ? 3 : 1;   // bit0 SDMA (node 0), bit1 CP graphics (node 1)
+        i->Engines = (1u << Gpu->KmdNodeCount()) - 1;   // bit0 SDMA (node 0), bit1 CP graphics (node 1)
         return STATUS_SUCCESS;
     }
 
@@ -241,7 +249,7 @@ NTSTATUS APIENTRY KmdCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CR
 {
     PAGED_CODE();
     const KMD_DEVICE* device = static_cast<KMD_DEVICE*>(hDevice);
-    if (p->NodeOrdinal >= (device->pAdapter->Gpu()->KmdCpReady() ? 2u : 1u))
+    if (p->NodeOrdinal >= device->pAdapter->Gpu()->KmdNodeCount())
         return STATUS_INVALID_PARAMETER;
     KMD_CONTEXT* c = (KMD_CONTEXT*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KMD_CONTEXT), KMD_TAG);
     if (!c) return STATUS_NO_MEMORY;
@@ -536,7 +544,8 @@ NTSTATUS APIENTRY KmdSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
     BC250_GPU* Gpu = Adapter(hAdapter)->Gpu();
     const auto* context = static_cast<const KMD_CONTEXT*>(p->hContext);
     const UINT node = context ? context->NodeOrdinal : p->NodeOrdinal;
-    if (node >= ARRAYSIZE(Gpu->Fences)) return STATUS_INVALID_PARAMETER;
+    if (!Gpu->KmdRunning()) return STATUS_DEVICE_NOT_READY;
+    if (node >= Gpu->KmdNodeCount()) return STATUS_INVALID_PARAMETER;
     const UINT start = p->DmaBufferSubmissionStartOffset, end = p->DmaBufferSubmissionEndOffset;
     const ULONGLONG Ib = (ULONGLONG)p->DmaBufferPhysicalAddress.QuadPart + start;
     ULONG Dwords = 0;
@@ -736,6 +745,7 @@ NTSTATUS APIENTRY KmdBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_
 {
     PAGED_CODE();
     BC250_GPU* Gpu = Adapter(hAdapter)->Gpu();
+    if (!Gpu->KmdRunning()) return STATUS_DEVICE_NOT_READY;
     ULONG* Out = (ULONG*)p->pDmaBuffer;
     UINT Room = p->DmaSize / 4;
     UINT Used = 0;
@@ -826,6 +836,18 @@ NTSTATUS APIENTRY KmdBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_
 // ----------------------------------------------------------------------------------------------
 // Render / Present
 // ----------------------------------------------------------------------------------------------
+
+// RenderKm receives DXGK_RENDERKM_COMMAND records from GDI. Keep these out
+// of the UMD packet translator while SupportKernelModeCommandBuffer is clear.
+static DXGKDDI_RENDERKM KmdRenderKm;
+_Use_decl_annotations_
+static NTSTATUS APIENTRY KmdRenderKm(CONST HANDLE hContext, DXGKARG_RENDER* pRenderKmArgs)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(hContext);
+    UNREFERENCED_PARAMETER(pRenderKmArgs);
+    return STATUS_NOT_SUPPORTED;
+}
 
 NTSTATUS APIENTRY KmdRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER* p)
 {
@@ -1115,6 +1137,7 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT* pDriverObject, _In_ UNICODE_
     d.DxgkDdiControlInterrupt             = KmdControlInterrupt;
     d.DxgkDdiCreateOverlay                = KmdCreateOverlay;
     d.DxgkDdiRender                       = KmdRender;
+    d.DxgkDdiRenderKm                     = KmdRenderKm;
     d.DxgkDdiPresent                      = KmdPresent;
 
     return DxgkInitialize(pDriverObject, pRegistryPath, &d);

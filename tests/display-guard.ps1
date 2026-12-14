@@ -13,21 +13,35 @@ $guard = [scriptblock]::Create($blocks[0].Extent.Text.Replace($restore, 'Restore
 
 function Start-Sleep { $result.Seconds++ }
 function Get-Content { $signal }
-function Add-Content {}
+function Add-Content { param($LiteralPath, $Value) $result.Log += $Value }
 function Restore-MockDisplay { $result.Restored = $true }
 function Unregister-ScheduledTask { $result.Disarmed = $true }
 function Get-Bc250Adapter { $adapter }
 function Get-Bc250Fallback { @{ Inf = 'oem32.inf' } }
 function Get-Bc250InfHash { $hash }
-function Get-CimInstance([string]$class) {
+function Get-CimInstance([string]$class, [string]$Filter) {
     if ($class -eq 'Win32_OperatingSystem') { return @{ LastBootUpTime = $boot } }
+    if ($class -eq 'Win32_PnPEntity') {
+        if ($Filter -ne "PNPClass='Display' AND Present=TRUE") { throw 'Unexpected inventory filter' }
+        if ($scenario -eq 'inventory unavailable') { return }
+        if ($scenario -ne 'only another AMD') { [pscustomobject]@{ DeviceID = $state.InstanceId } }
+        if ($scenario -in 'second AMD', 'only another AMD', 'other AMD plus Code 43') {
+            [pscustomobject]@{ DeviceID = 'PCI\VEN_1002&DEV_15D8&REV_00\4&4321' }
+        }
+        [pscustomobject]@{ DeviceID = 'PCI\VEN_8086&DEV_1234&REV_00\4&5678' }
+        return
+    }
     if ($mode) {
-        [pscustomobject]@{ PNPDeviceID = 'GPU'; ConfigManagerErrorCode = 0; CurrentHorizontalResolution = 1920; CurrentVerticalResolution = 1080 }
+        [pscustomobject]@{ PNPDeviceID = $state.InstanceId; ConfigManagerErrorCode = 0; CurrentHorizontalResolution = 1920; CurrentVerticalResolution = 1080 }
     }
 }
-function Get-WinEvent {
+function Get-WinEvent([hashtable]$FilterHashtable) {
     if ($eventXml) {
-        $item = [pscustomobject]@{}
+        $start = if ($days -gt 0) { $boot } else { $state.Armed }
+        if ($FilterHashtable.StartTime -ne $start -or $FilterHashtable.Id -ne 549 -or
+            $FilterHashtable.LogName -ne 'Microsoft-Windows-DxgKrnl-Admin') { throw 'Unexpected event filter' }
+        $created = if ($scenario -like 'stale *') { $start.AddSeconds(-1) } else { $start.AddSeconds(1) }
+        $item = [pscustomobject]@{ Id = 549; TimeCreated = $created }
         Add-Member -InputObject $item -MemberType ScriptMethod -Name ToXml -Value { $eventXml }
         $item
     }
@@ -39,7 +53,7 @@ $mocks = 'Start-Sleep', 'Get-Content', 'Add-Content', 'Restore-MockDisplay', 'Un
 $unsafe = $guard.Ast.Find({
     param($node)
     $node -is [Management.Automation.Language.RedirectionAst] -or
-    ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Extent.Text -ne '$_.ToXml()')
+    ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Extent.Text -ne '$record.ToXml()')
 }, $true)
 if ($unsafe) { throw "Unexpected guard operation: $unsafe" }
 $commands = $guard.Ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)
@@ -51,7 +65,13 @@ foreach ($command in $commands) {
     }
 }
 
-$state = @{ InstanceId = 'GPU'; FallbackInf = 'oem32.inf'; Armed = Get-Date; KmdHash = 'match'; TrialId = 'trial' }
+$state = @{ InstanceId = 'PCI\VEN_1002&DEV_13FE&REV_00\4&1234'; FallbackInf = 'oem32.inf'; Armed = Get-Date; KmdHash = 'match'; TrialId = 'trial' }
+$event549 = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>549</EventID></System>" +
+    "<EventData><Data Name='GraphicsVendorId'>4098</Data><Data Name='Status'>3221225561</Data>" +
+    "<Data Name='FailureReason'>3</Data></EventData></Event>"
+$otherDevice = $event549.Replace('</EventData>', "<Data Name='GraphicsDeviceId'>5592</Data></EventData>")
+$otherInstance = $event549.Replace('</EventData>', "<Data Name='InstanceId'>PCI\VEN_1002&amp;DEV_13FE&amp;REV_00\4&amp;9999</Data></EventData>")
+$legacy = '<Event><EventData><Data>VEN_1002&amp;DEV_13FE</Data></EventData></Event>'
 $cases = @(
     # Scenario, boot day relative to installation, problem, active mode, event, INF hash, restore, disarm
     @('live OK',          -1,  0, $true,  '', 'match', $false, $false),
@@ -61,23 +81,42 @@ $cases = @(
     @('package replaced',  1, 43, $false, '', 'other', $false, $true),
     @('missing mode',      1,  0, $false, '', 'match', $true,  $true),
     @('disabled service',  1, 32, $false, '', 'match', $true,  $true),
-    @('BC-250 event',      1,  0, $true, 'VEN_1002&amp;DEV_13FE', 'match', $true,  $true),
-    @('unrelated event',   1,  0, $true, 'VEN_1002&amp;DEV_15D8', 'match', $false, $true),
+    @('BC-250 event',      1,  0, $true, $legacy, 'match', $true,  $true),
+    @('unrelated event',   1,  0, $true, $legacy.Replace('13FE','15D8'), 'match', $false, $true),
     @('post-start error', -1, 43, $false, '', 'match', $true,  $true, 'trial'),
     @('unstable mode',    -1,  0, $true,  '', 'match', $true,  $true, 'trial'),
     @('old signal',       -1,  0, $true,  '', 'match', $false, $false, 'old'),
     @('signal at boot',    1,  0, $true,  '', 'match', $false, $true, 'trial'),
-    @('different driver', -1, 43, $false, '', 'other', $false, $false, 'trial')
+    @('different driver', -1, 43, $false, $event549, 'other', $false, $false, 'trial'),
+    @('numeric event',    -1,  0, $true, $event549, 'match', $true, $true),
+    @('actual Code 43',   -1, 43, $false, $event549, 'match', $true, $true, 'trial'),
+    @('numeric at boot',   1,  0, $true, $event549, 'match', $true, $true),
+    @('stale live',       -1,  0, $true, $event549, 'match', $false, $false),
+    @('stale boot',        1,  0, $true, $event549, 'match', $false, $true),
+    @('second AMD',       -1,  0, $true, $event549, 'match', $false, $false),
+    @('only another AMD', -1,  0, $true, $event549, 'match', $false, $false),
+    @('other AMD plus Code 43', -1, 43, $false, $event549, 'match', $true, $true),
+    @('inventory unavailable', -1, 0, $true, $event549, 'match', $false, $false),
+    @('other vendor',     -1,  0, $true, $event549.Replace('4098','4318'), 'match', $false, $false),
+    @('other device',     -1,  0, $true, $otherDevice, 'match', $false, $false),
+    @('other instance',   -1,  0, $true, $otherInstance, 'match', $false, $false),
+    @('status success',   -1,  0, $true, $event549.Replace('3221225561','0'), 'match', $false, $false),
+    @('unknown reason',   -1,  0, $true, $event549.Replace('>3<','>5<'), 'match', $false, $false)
 )
 foreach ($case in $cases) {
     $scenario, $days, $problem, $mode, $eventXml, $hash, $wantRestore, $wantDisarm, $signal = $case
     $boot = $state.Armed.AddDays($days)
-    $adapter = @{ InstanceId = 'GPU'; Service = 'BC250Kmd'; Inf = 'oem33.inf'; Problem = $problem; Started = ($problem -eq 0) }
-    $result = @{ Restored = $false; Disarmed = $false; Seconds = 0 }
+    $adapter = @{ InstanceId = $state.InstanceId; Service = 'BC250Kmd'; Inf = 'oem33.inf'; Problem = $problem; Started = ($problem -eq 0) }
+    $result = @{ Restored = $false; Disarmed = $false; Seconds = 0; Log = '' }
     & $guard
     $seconds = if ($days -lt 0 -and $signal -eq 'trial') { 1 } else { 90 }
     if ($result.Restored -ne $wantRestore -or $result.Disarmed -ne $wantDisarm -or $result.Seconds -ne $seconds) {
         throw "Guard failed for '$scenario': restored=$($result.Restored), disarmed=$($result.Disarmed)."
+    }
+    $expectStatus = $scenario -in 'numeric event', 'actual Code 43', 'numeric at boot'
+    if (($result.Log -match 'Status=0xC0000059 FailureReason=3') -ne $expectStatus -or
+        ($problem -eq 43 -and $wantRestore -and $result.Log -notmatch 'PnP problem 43')) {
+        throw "Wrong diagnostic for '$scenario' in '$($result.Log)'"
     }
 }
 Write-Host "PASS display-guard ($($cases.Count) offline cases)"

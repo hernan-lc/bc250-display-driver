@@ -77,7 +77,8 @@ public:
     BOOLEAN  Isr();  // DIRQL
 
     // --- M5b: services for the full WDDM driver (BC250Kmd) ---
-    NTSTATUS  KmdBringUp();                      // PASSIVE: GART + IH + SDMA (firmware from disk)
+    NTSTATUS  KmdPrepare();                      // PASSIVE: check resources and read firmware files
+    NTSTATUS  KmdBringUp();                      // PASSIVE: program engines once VidMm requests segments
     VOID      KmdHalt();                         // PASSIVE: TDR reset
     NTSTATUS  KmdRestart();                      // PASSIVE: TDR restart
     ULONGLONG VramSegmentMc() const   { return m_FbStart + BC250_KMD_VRAM_OFFSET; }
@@ -96,7 +97,8 @@ public:
     VOID      KmdSubmitCp(ULONGLONG IbMc, ULONG Dwords, ULONG FenceId); // node 1 (CP graphics ring)
     ULONG     KmdCompletedFence() const { return m_Scratch ? ScrRead(BC250_SCR_FENCE) : 0; }
     ULONG     KmdCompletedFenceCp() const { return m_Scratch ? ScrRead(BC250_SCR_CP_FENCE) : 0; }
-    BOOLEAN   KmdCpReady() const { return m_CpReady; }
+    UINT      KmdNodeCount() const { return m_KmdHasCp ? 2 : 1; }
+    BOOLEAN   KmdRunning() const { return m_KmdMode; }
     BOOLEAN   KmdWaitIdle(ULONG TimeoutUs);      // PASSIVE
     ULONG     KmdLastStep() const { return m_KmdStep; }
 
@@ -216,7 +218,9 @@ private:
     volatile LONG      m_LastClient, m_LastSrc, m_LastSrcData, m_IhOverflow;
 
     volatile BOOLEAN m_KmdMode;         // notify VidSch only while the engines are live
-    ULONG     m_KmdStep;                // last KmdBringUp step reached (diagnostics)
+    ULONG     m_KmdStep;                // last preparation or engine step reached
+    BOOLEAN   m_KmdHasCp;               // fixed topology for the lifetime of this start
+    NTSTATUS  m_KmdStartStatus;         // STATUS_PENDING between preparation and segment enumeration
     BOOLEAN   m_Msi;                    // interrupt resource is message-signaled
     NTSTATUS  LoadFirmwareFile(_In_ PCWSTR Name, ULONG Engine);   // file name under BC250_FW_DIR
 

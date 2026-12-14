@@ -7,8 +7,15 @@ static void* Allocate(SIZE_T bytes) { ++outstanding; return calloc(1, bytes); }
 static void Release(void* p) { --outstanding; free(p); }
 #define ExAllocatePool2(flags, size, tag) Allocate(size)
 #define ExFreePoolWithTag(p, tag) Release(p)
-// Discard driver registration. Replace kernel-only mappings with two test pages.
-#define DxgkInitialize(driver, path, table) ((void)(driver), (void)(path), (void)(table), STATUS_SUCCESS)
+// DriverEntry builds its table on the stack. Copy it while it is still valid.
+static DRIVER_INITIALIZATION_DATA registered;
+static NTSTATUS CaptureRegistration(DRIVER_OBJECT*, UNICODE_STRING*, DRIVER_INITIALIZATION_DATA* table)
+{
+    registered = *table;
+    return STATUS_SUCCESS;
+}
+#define DxgkInitialize CaptureRegistration
+// Replace kernel-only mappings with two test pages.
 #define ProbeForRead(address, size, alignment) ((void)0)
 static UCHAR testVram[2 * PAGE_SIZE], systemPages[2 * PAGE_SIZE];
 #undef MmGetSystemAddressForMdlSafe
@@ -43,9 +50,51 @@ static void DeleteTimer(PEX_TIMER, BOOLEAN cancel, BOOLEAN wait, PEXT_DELETE_PAR
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 
 void Bc250Trace(DEVICE_OBJECT*, PCWSTR, ULONG) {}
+// Link the real KMD DriverEntry without loading the separate display implementation.
+NTSTATUS BddDdiAddDevice(DEVICE_OBJECT*, PVOID*) { return STATUS_NOT_SUPPORTED; }
 NTSTATUS BddDdiStartDevice(VOID*, DXGK_START_INFO*, DXGKRNL_INTERFACE*, ULONG*, ULONG*) { return STATUS_SUCCESS; }
 NTSTATUS BddDdiStopDevice(VOID*) { return STATUS_SUCCESS; }
-NTSTATUS BC250_GPU::KmdBringUp() { return STATUS_SUCCESS; }
+NTSTATUS BddDdiRemoveDevice(VOID*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS BddDdiDispatchIoRequest(VOID*, ULONG, VIDEO_REQUEST_PACKET*) { return STATUS_NOT_SUPPORTED; }
+BOOLEAN BddDdiInterruptRoutine(VOID*, ULONG) { return FALSE; }
+VOID BddDdiDpcRoutine(VOID*) {}
+NTSTATUS BddDdiQueryChildRelations(VOID*, DXGK_CHILD_DESCRIPTOR*, ULONG) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS BddDdiQueryChildStatus(VOID*, DXGK_CHILD_STATUS*, BOOLEAN) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS BddDdiQueryDeviceDescriptor(VOID*, ULONG, DXGK_DEVICE_DESCRIPTOR*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS BddDdiSetPowerState(VOID*, ULONG, DEVICE_POWER_STATE, POWER_ACTION) { return STATUS_NOT_SUPPORTED; }
+VOID BddDdiResetDevice(VOID*) {}
+VOID BddDdiUnload() {}
+NTSTATUS APIENTRY BddDdiSetPointerPosition(HANDLE, const DXGKARG_SETPOINTERPOSITION*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiSetPointerShape(HANDLE, const DXGKARG_SETPOINTERSHAPE*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiEscape(HANDLE, const DXGKARG_ESCAPE*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiIsSupportedVidPn(HANDLE, DXGKARG_ISSUPPORTEDVIDPN*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiRecommendFunctionalVidPn(HANDLE, const DXGKARG_RECOMMENDFUNCTIONALVIDPN*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiEnumVidPnCofuncModality(HANDLE, const DXGKARG_ENUMVIDPNCOFUNCMODALITY*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiSetVidPnSourceVisibility(HANDLE, const DXGKARG_SETVIDPNSOURCEVISIBILITY*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiCommitVidPn(HANDLE, const DXGKARG_COMMITVIDPN*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiUpdateActiveVidPnPresentPath(HANDLE, const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiRecommendMonitorModes(HANDLE, const DXGKARG_RECOMMENDMONITORMODES*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiQueryVidPnHWCapability(HANDLE, DXGKARG_QUERYVIDPNHWCAPABILITY*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiStopDeviceAndReleasePostDisplayOwnership(VOID*, D3DDDI_VIDEO_PRESENT_TARGET_ID,
+    DXGK_DISPLAY_INFORMATION*) { return STATUS_NOT_SUPPORTED; }
+NTSTATUS APIENTRY BddDdiSystemDisplayEnable(VOID*, D3DDDI_VIDEO_PRESENT_TARGET_ID, PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS,
+    UINT*, UINT*, D3DDDIFORMAT*) { return STATUS_NOT_SUPPORTED; }
+VOID APIENTRY BddDdiSystemDisplayWrite(VOID*, VOID*, UINT, UINT, UINT, UINT, UINT) {}
+static UINT prepareCalls, bringUpCalls;
+static NTSTATUS startResult;
+NTSTATUS BC250_GPU::KmdPrepare()
+{
+    ++prepareCalls;
+    m_KmdMode = FALSE;
+    m_KmdHasCp = TRUE;
+    return STATUS_SUCCESS;
+}
+NTSTATUS BC250_GPU::KmdBringUp()
+{
+    ++bringUpCalls;
+    m_KmdMode = NT_SUCCESS(startResult);
+    return startResult;
+}
 void BC250_GPU::KmdHalt() {}
 NTSTATUS BC250_GPU::KmdRestart() { return STATUS_SUCCESS; }
 BOOLEAN BC250_GPU::KmdWaitIdle(ULONG) { return TRUE; }
@@ -68,8 +117,6 @@ BC250_GPU::BC250_GPU()
     m_FbWidth = 1920;
     m_FbHeight = 1080;
     m_FbPitch = 7680;
-    m_CpReady = TRUE;
-    m_KmdMode = TRUE;
     m_Dxgk.DxgkCbSynchronizeExecution = [](HANDLE, PKSYNCHRONIZE_ROUTINE routine, PVOID context, ULONG, PBOOLEAN result) {
         *result = routine(context);
         return STATUS_SUCCESS;
@@ -86,8 +133,55 @@ static UINT lastNode, lastSize, lastFence;
 void BC250_GPU::KmdSubmit(ULONGLONG, ULONG size, ULONG fence) { lastNode = 0; lastSize = size; lastFence = fence; }
 void BC250_GPU::KmdSubmitCp(ULONGLONG, ULONG size, ULONG fence) { lastNode = 1; lastSize = size; lastFence = fence; }
 
+static int TestRegistration(BASIC_DISPLAY_DRIVER& adapter)
+{
+    DRIVER_OBJECT driver = {};
+    UNICODE_STRING path = {};
+    CHECK(DriverEntry(&driver, &path) == STATUS_SUCCESS);
+    const auto& d = registered;
+    CHECK(d.Version == DXGKDDI_INTERFACE_VERSION_WIN8);
+    CHECK(d.DxgkDdiAddDevice && d.DxgkDdiStartDevice == KmdStartDevice && d.DxgkDdiStopDevice && d.DxgkDdiRemoveDevice);
+    CHECK(d.DxgkDdiDispatchIoRequest && d.DxgkDdiInterruptRoutine && d.DxgkDdiDpcRoutine);
+    CHECK(d.DxgkDdiQueryChildRelations && d.DxgkDdiQueryChildStatus && d.DxgkDdiQueryDeviceDescriptor);
+    CHECK(d.DxgkDdiSetPowerState && d.DxgkDdiResetDevice && d.DxgkDdiUnload);
+    CHECK(d.DxgkDdiQueryAdapterInfo == KmdQueryAdapterInfo && d.DxgkDdiEscape);
+    CHECK(d.DxgkDdiCreateDevice && d.DxgkDdiDestroyDevice && d.DxgkDdiCreateContext && d.DxgkDdiDestroyContext);
+    CHECK(d.DxgkDdiCreateAllocation && d.DxgkDdiDestroyAllocation && d.DxgkDdiDescribeAllocation);
+    CHECK(d.DxgkDdiGetStandardAllocationDriverData && d.DxgkDdiOpenAllocation && d.DxgkDdiCloseAllocation);
+    CHECK(d.DxgkDdiPatch && d.DxgkDdiSubmitCommand && d.DxgkDdiPreemptCommand && d.DxgkDdiBuildPagingBuffer);
+    CHECK(d.DxgkDdiResetFromTimeout && d.DxgkDdiRestartFromTimeout && d.DxgkDdiCollectDbgInfo && d.DxgkDdiQueryCurrentFence);
+    CHECK(d.DxgkDdiSetPalette && d.DxgkDdiSetPointerPosition && d.DxgkDdiSetPointerShape);
+    CHECK(d.DxgkDdiIsSupportedVidPn && d.DxgkDdiRecommendFunctionalVidPn && d.DxgkDdiEnumVidPnCofuncModality);
+    CHECK(d.DxgkDdiSetVidPnSourceAddress && d.DxgkDdiSetVidPnSourceVisibility && d.DxgkDdiCommitVidPn);
+    CHECK(d.DxgkDdiUpdateActiveVidPnPresentPath && d.DxgkDdiRecommendMonitorModes && d.DxgkDdiRecommendVidPnTopology);
+    CHECK(d.DxgkDdiQueryVidPnHWCapability && d.DxgkDdiGetScanLine && d.DxgkDdiControlInterrupt && d.DxgkDdiStopCapture);
+    CHECK(d.DxgkDdiStopDeviceAndReleasePostDisplayOwnership && d.DxgkDdiSystemDisplayEnable && d.DxgkDdiSystemDisplayWrite);
+    CHECK(d.DxgkDdiPresent == KmdPresent && d.DxgkDdiRender == KmdRender && d.DxgkDdiRenderKm == KmdRenderKm);
+
+    KMD_DEVICE device = { &adapter, NULL };
+    KMD_CONTEXT context = { &device, 0 };
+    DXGK_RENDERKM_COMMAND command = {};
+    command.OpCode = DXGK_GDIOP_COLORFILL;
+    command.CommandSize = sizeof(command);
+    UINT dma = 0xAABBCCDD;
+    D3DDDI_PATCHLOCATIONLIST patch = {};
+    patch.DriverId = 0x1234;
+    DXGKARG_RENDER args = {};
+    args.pCommand = &command;
+    args.CommandLength = sizeof(command);
+    args.pDmaBuffer = &dma;
+    args.DmaSize = sizeof(dma);
+    args.pPatchLocationListOut = &patch;
+    args.PatchLocationListOutSize = 1;
+    CHECK(d.DxgkDdiRenderKm(&context, &args) == STATUS_NOT_SUPPORTED);
+    CHECK(args.pDmaBuffer == &dma && dma == 0xAABBCCDD && !args.MultipassOffset);
+    CHECK(args.pPatchLocationListOut == &patch && patch.DriverId == 0x1234 && !outstanding);
+    return 0;
+}
+
 template<class T, class D> static int TestSegments(BASIC_DISPLAY_DRIVER& adapter, DXGK_QUERYADAPTERINFOTYPE type)
 {
+    const auto calls = bringUpCalls;
     DXGKARG_QUERYADAPTERINFO q = {};
     T out = {};
     q.Type = type;
@@ -98,8 +192,10 @@ template<class T, class D> static int TestSegments(BASIC_DISPLAY_DRIVER& adapter
     out.pSegmentDescriptor = descriptors;
     out.NbSegment = 1;
     CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_BUFFER_TOO_SMALL && !descriptors[0].Size);
+    CHECK(bringUpCalls == calls);
     out.NbSegment = 2;
     CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS);
+    CHECK(bringUpCalls == calls + 1 && adapter.Gpu()->KmdRunning());
     CHECK(descriptors[0].Flags.CpuVisible && descriptors[0].BaseAddress.QuadPart == 0xF408000000ll);
     CHECK(descriptors[0].CpuTranslatedAddress.QuadPart == 0xC8000000ll && descriptors[0].Size == 128u << 20);
     CHECK(descriptors[1].Flags.Aperture && descriptors[1].BaseAddress.QuadPart == 1 << 20);
@@ -110,6 +206,13 @@ template<class T, class D> static int TestSegments(BASIC_DISPLAY_DRIVER& adapter
 int main()
 {
     BASIC_DISPLAY_DRIVER adapter(NULL);
+    int line = TestRegistration(adapter);
+    if (line) return line;
+    DXGK_START_INFO start = {};
+    DXGKRNL_INTERFACE interfaceData = {};
+    ULONG views = 0, children = 0;
+    CHECK(registered.DxgkDdiStartDevice(&adapter, &start, &interfaceData, &views, &children) == STATUS_SUCCESS);
+    CHECK(prepareCalls == 1 && !bringUpCalls && !adapter.Gpu()->KmdRunning());
     MDL mdl = {};
     mdl.ByteCount = PAGE_SIZE;
     testVram[PAGE_SIZE] = 0xBB;
@@ -123,15 +226,18 @@ int main()
     UINT reply[] = { 0xFFFFFFFF, 0xAA55AA55 };
     q.pOutputData = reply;
     q.OutputDataSize = 3;
-    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_BUFFER_TOO_SMALL && reply[0] == 0xFFFFFFFF);
+    CHECK(registered.DxgkDdiQueryAdapterInfo(&adapter, &q) == STATUS_BUFFER_TOO_SMALL && reply[0] == 0xFFFFFFFF);
     q.OutputDataSize = 4;
-    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && reply[0] == 1 && reply[1] == 0xAA55AA55);
+    CHECK(registered.DxgkDdiQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && reply[0] == 1 && reply[1] == 0xAA55AA55);
+    // The current WDK must preserve the WIN8 x64 prefix of DXGK_DRIVERCAPS.
+    static_assert(offsetof(DXGK_DRIVERCAPS, WDDMVersion) == 336, "Unexpected WDDM version offset");
+    static_assert(offsetof(DXGK_DRIVERCAPS, SupportSurpriseRemovalInHibernation) == 542, "Unexpected WIN8 caps layout");
     DXGK_DRIVERCAPS caps;
     memset(&caps, 0xCC, sizeof(caps));
     q.Type = DXGKQAITYPE_DRIVERCAPS;
     q.pOutputData = &caps;
     q.OutputDataSize = 544; // observed on Windows 11 build 26100
-    CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && caps.SchedulingCaps.MultiEngineAware);
+    CHECK(registered.DxgkDdiQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && caps.SchedulingCaps.MultiEngineAware);
     CHECK(caps.GpuEngineTopology.NbAsymetricProcessingNodes == 2 && caps.WDDMVersion == 0);
     CHECK(caps.PresentationCaps.AlignmentShift == 2 && caps.PresentationCaps.NoOverlapScreenBlt);
     CHECK(!caps.PresentationCaps.SupportKernelModeCommandBuffer && !caps.SupportNonVGA);
@@ -142,7 +248,27 @@ int main()
     q.pOutputData = &deviceCaps;
     q.OutputDataSize = sizeof(deviceCaps);
     CHECK(KmdQueryAdapterInfo(&adapter, &q) == STATUS_SUCCESS && deviceCaps.WDDMVersion == caps.WDDMVersion);
-    int line = TestSegments<DXGK_QUERYSEGMENTOUT, DXGK_SEGMENTDESCRIPTOR>(adapter, DXGKQAITYPE_QUERYSEGMENT);
+    // A post-start failure after just queries 1 and 47 must never leave
+    // the hardware running or accept a premature paging/submission request.
+    DXGKARG_SUBMITCOMMAND early = {};
+    DXGKARG_BUILDPAGINGBUFFER paging = {};
+    CHECK(KmdSubmitCommand(&adapter, &early) == STATUS_DEVICE_NOT_READY);
+    CHECK(KmdBuildPagingBuffer(&adapter, &paging) == STATUS_DEVICE_NOT_READY);
+    CHECK(!bringUpCalls && !gpu->KmdRunning());
+    {
+        BASIC_DISPLAY_DRIVER failed(NULL);
+        DXGK_QUERYSEGMENTOUT3 out = {};
+        DXGK_SEGMENTDESCRIPTOR3 descriptors[2] = {};
+        out.NbSegment = 2;
+        out.pSegmentDescriptor = descriptors;
+        q.Type = DXGKQAITYPE_QUERYSEGMENT3;
+        q.pOutputData = &out;
+        q.OutputDataSize = sizeof(out);
+        startResult = STATUS_DEVICE_NOT_READY;
+        CHECK(KmdQueryAdapterInfo(&failed, &q) == startResult && !descriptors[0].Size && !failed.Gpu()->KmdRunning());
+        startResult = STATUS_SUCCESS;
+    }
+    line = TestSegments<DXGK_QUERYSEGMENTOUT, DXGK_SEGMENTDESCRIPTOR>(adapter, DXGKQAITYPE_QUERYSEGMENT);
     if (line) return line;
     line = TestSegments<DXGK_QUERYSEGMENTOUT3, DXGK_SEGMENTDESCRIPTOR3>(adapter, DXGKQAITYPE_QUERYSEGMENT3);
     if (line) return line;
