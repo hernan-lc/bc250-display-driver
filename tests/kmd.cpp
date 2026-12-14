@@ -15,6 +15,28 @@ static UCHAR testVram[2 * PAGE_SIZE], systemPages[2 * PAGE_SIZE];
 #define MmGetSystemAddressForMdlSafe(mdl, flags) systemPages
 #define MmMapIoSpaceEx(pa, size, flags) (testVram + ((pa).QuadPart - 0xC8000000ll))
 #define MmUnmapIoSpace(ptr, size) ((void)0)
+static PEXT_CALLBACK tick;
+static PVOID tickContext;
+static ULONG64 now = 100000;
+static LONGLONG period;
+static UINT timers, interrupts, queued;
+static DXGKARGCB_NOTIFY_INTERRUPT_DATA notification;
+static PEX_TIMER AllocateTimer(PEXT_CALLBACK callback, PVOID context, ULONG)
+{
+    tick = callback;
+    tickContext = context;
+    ++timers;
+    return (PEX_TIMER)&timers;
+}
+static ULONG64 QueryTime(ULONG64* counter) { *counter = 0; return now; }
+#define KeQueryInterruptTimePrecise QueryTime
+#define ExAllocateTimer AllocateTimer
+#define ExSetTimer(timer, due, interval, args) (period = (interval))
+static void DeleteTimer(PEX_TIMER, BOOLEAN cancel, BOOLEAN wait, PEXT_DELETE_PARAMETERS)
+{
+    if (cancel && wait) --timers;
+}
+#define ExDeleteTimer DeleteTimer
 #include "../src/kmd/bc250_kmd.cxx"
 #pragma code_seg()
 
@@ -47,6 +69,16 @@ BC250_GPU::BC250_GPU()
     m_FbHeight = 1080;
     m_FbPitch = 7680;
     m_CpReady = TRUE;
+    m_KmdMode = TRUE;
+    m_Dxgk.DxgkCbSynchronizeExecution = [](HANDLE, PKSYNCHRONIZE_ROUTINE routine, PVOID context, ULONG, PBOOLEAN result) {
+        *result = routine(context);
+        return STATUS_SUCCESS;
+    };
+    m_Dxgk.DxgkCbNotifyInterrupt = [](HANDLE, DXGKARGCB_NOTIFY_INTERRUPT_DATA* data) {
+        notification = *data;
+        ++interrupts;
+    };
+    m_Dxgk.DxgkCbQueueDpc = [](HANDLE) -> BOOLEAN { ++queued; return TRUE; };
 }
 ULONGLONG BC250_GPU::VramSegmentSize() const { return 128ull << 20; }
 ULONGLONG BC250_GPU::ScanoutMc() const { return m_FbStart; }
@@ -122,6 +154,36 @@ int main()
     submit.DmaBufferSize = submit.DmaBufferSubmissionEndOffset = 32;
     submit.SubmissionFenceId = 8;
     CHECK(KmdSubmitCommand(&adapter, &submit) == STATUS_SUCCESS && lastNode == 1 && lastSize == 8 && lastFence == 8);
+    DXGKARG_PREEMPTCOMMAND preempt = {};
+    preempt.NodeOrdinal = 1;
+    preempt.PreemptionFenceId = 23;
+    CHECK(KmdPreemptCommand(&adapter, &preempt) == STATUS_SUCCESS && !interrupts);
+    gpu->KmdComplete(1, 7);
+    CHECK(interrupts == 1 && notification.InterruptType == DXGK_INTERRUPT_DMA_COMPLETED);
+    gpu->KmdComplete(1, 8);
+    CHECK(interrupts == 2 && notification.InterruptType == DXGK_INTERRUPT_DMA_PREEMPTED);
+    CHECK(notification.DmaPreempted.PreemptionFenceId == 23 && notification.DmaPreempted.LastCompletedFenceId == 8);
+    gpu->KmdComplete(1, 8);
+    CHECK(interrupts == 2);
+    preempt.NodeOrdinal = 0;
+    preempt.PreemptionFenceId = 24;
+    CHECK(KmdPreemptCommand(&adapter, &preempt) == STATUS_SUCCESS && interrupts == 3 && queued == 1);
+    CHECK(notification.DmaPreempted.PreemptionFenceId == 24 && notification.DmaPreempted.LastCompletedFenceId == 0);
+    DXGKARG_SETVIDPNSOURCEADDRESS primary = {};
+    primary.PrimaryAddress.QuadPart = 0xF409000000ll;
+    CHECK(KmdSetVidPnSourceAddress(&adapter, &primary) == STATUS_SUCCESS);
+    CHECK(KmdControlInterrupt(&adapter, DXGK_INTERRUPT_DMA_FAULTED, TRUE) == STATUS_NOT_IMPLEMENTED && !timers);
+    CHECK(KmdControlInterrupt(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS && period == 166667);
+    CHECK(KmdControlInterrupt(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS && timers == 1);
+    now += period;
+    tick(NULL, tickContext);
+    CHECK(interrupts == 4 && queued == 2 && notification.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC);
+    CHECK(notification.CrtcVsync.PhysicalAddress.QuadPart == primary.PrimaryAddress.QuadPart);
+    DXGKARG_GETSCANLINE scan = {};
+    CHECK(KmdGetScanLine(&adapter, &scan) == STATUS_SUCCESS && scan.InVerticalBlank);
+    now += period - 1;
+    CHECK(KmdGetScanLine(&adapter, &scan) == STATUS_SUCCESS && !scan.InVerticalBlank && scan.ScanLine == 1079);
+    CHECK(KmdControlInterrupt(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, FALSE) == STATUS_SUCCESS && !timers);
     submit.Flags.NullRendering = 1;
     CHECK(KmdSubmitCommand(&adapter, &submit) == STATUS_SUCCESS && lastSize == 0);
     KmdDestroyContext(create.hContext);

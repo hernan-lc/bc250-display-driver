@@ -76,6 +76,7 @@ BOOLEAN BC250_GPU::Isr()
     if (Wptr & BC250_IH_RB_WPTR__RB_OVERFLOW_MASK) InterlockedIncrement(&m_IhOverflow);
     Wptr &= BC250_IH_RB_WPTR__OFFSET_MASK;
     Wptr &= (BC250_IH_RING_SIZE - 1);
+    if (Wptr & 31u) return FALSE; // a partial entry is unreachable in the 32-byte consumer loop
     if (Wptr == m_IhRptr) return FALSE;                   // not ours (shared line)
     BOOLEAN SdmaDone = FALSE, CpDone = FALSE;
 
@@ -102,28 +103,18 @@ BOOLEAN BC250_GPU::Isr()
     Wreg(BC250_IH_RB_RPTR, m_IhRptr);
     InterlockedIncrement64(&m_IntCount);
 
+#ifdef BC250_KMD
     if (m_KmdMode && (SdmaDone || CpDone))
     {
         // node 0: SDMA FENCE + TRAP; node 1: CP RELEASE_MEM (EOP interrupt)
-        DXGKARGCB_NOTIFY_INTERRUPT_DATA d;
-        if (SdmaDone)
-        {
-            RtlZeroMemory(&d, sizeof(d));
-            d.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-            d.DmaCompleted.SubmissionFenceId = ScrRead(BC250_SCR_FENCE);
-            d.DmaCompleted.NodeOrdinal = 0;
-            m_Dxgk.DxgkCbNotifyInterrupt(m_Dxgk.DeviceHandle, &d);
-        }
-        if (CpDone)
-        {
-            RtlZeroMemory(&d, sizeof(d));
-            d.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-            d.DmaCompleted.SubmissionFenceId = ScrRead(BC250_SCR_CP_FENCE);
-            d.DmaCompleted.NodeOrdinal = 1;
-            m_Dxgk.DxgkCbNotifyInterrupt(m_Dxgk.DeviceHandle, &d);
-        }
+        if (SdmaDone) KmdComplete(0, ScrRead(BC250_SCR_FENCE));
+        if (CpDone) KmdComplete(1, ScrRead(BC250_SCR_CP_FENCE));
         m_Dxgk.DxgkCbQueueDpc(m_Dxgk.DeviceHandle);
     }
+#else
+    UNREFERENCED_PARAMETER(SdmaDone);
+    UNREFERENCED_PARAMETER(CpDone);
+#endif
     return TRUE;
 }
 
@@ -197,6 +188,11 @@ void BC250_GPU::Start(const DXGKRNL_INTERFACE* pDxgk, const DXGK_DEVICE_INFO* pD
     m_FbPitch  = pScanout->Pitch;
     m_FbSize   = pScanout->Height * pScanout->Pitch;
     m_DeveloperMode = ReadDeveloperMode();
+    // A PnP restart can assign different resources to the same device object.
+    m_BarVram = {};
+    m_BarDoorbell = {};
+    m_BarMmio = {};
+    m_Msi = FALSE;
 
     // PCI identity
     PCI_COMMON_HEADER Hdr = {0};
@@ -247,6 +243,9 @@ void BC250_GPU::Start(const DXGKRNL_INTERFACE* pDxgk, const DXGK_DEVICE_INFO* pD
 void BC250_GPU::Stop()
 {
     PAGED_CODE();
+#ifdef BC250_KMD
+    KmdControlVsync(FALSE); // wait for timer callbacks before releasing dxgkrnl resources
+#endif
     ExAcquireFastMutex(&m_Lock);
     m_KmdMode = FALSE;
     if (m_SdmaReady) SdmaHalt();
@@ -286,6 +285,10 @@ void BC250_GPU::Stop()
 BOOLEAN BC250_GPU::ReadDeveloperMode()
 {
     PAGED_CODE();
+#ifdef BC250_KMD
+    // The scheduler owns these engines even during a timeout reset.
+    return FALSE;
+#else
     HANDLE hKey = NULL;
     if (!m_pPdo || !NT_SUCCESS(IoOpenDeviceRegistryKey(m_pPdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ, &hKey))) return FALSE;
     UNICODE_STRING Name = RTL_CONSTANT_STRING(L"DeveloperMode");
@@ -299,6 +302,7 @@ BOOLEAN BC250_GPU::ReadDeveloperMode()
     }
     ZwClose(hKey);
     return On;
+#endif
 }
 
 VOID BC250_GPU::ReadMemoryLayout()
@@ -538,7 +542,7 @@ NTSTATUS BC250_GPU::GartMapTestPage()
 }
 
 // ----------------------------------------------------------------------------------------------
-// M2: IH ring (navi10_ih_irq_init, ring 0 only, no doorbell, no MSI)
+// M2: IH ring (navi10_ih_irq_init, ring 0 only, no doorbell)
 // ----------------------------------------------------------------------------------------------
 
 VOID BC250_GPU::IhDisable()
@@ -1124,6 +1128,10 @@ NTSTATUS BC250_GPU::KmdBringUp()
     PAGED_CODE();
     m_KmdStep = 1;
     if (!m_Mmio || !m_Msi || !ScanoutMc() || !VramSegmentSize()) return STATUS_DEVICE_NOT_READY;
+#ifdef BC250_KMD
+    RtlZeroMemory(Fences, sizeof(Fences));
+    PrimaryAddress = (LONG64)ScanoutMc();
+#endif
     m_KmdStep = 2;
     NTSTATUS St = LoadFirmwareFile(L"cyan_skillfish2_sdma.bin", BC250_FW_SDMA0);   // file I/O at PASSIVE, outside the lock
     if (!NT_SUCCESS(St)) return St;
@@ -1150,13 +1158,33 @@ NTSTATUS BC250_GPU::KmdBringUp()
 VOID BC250_GPU::KmdHalt()
 {
     PAGED_CODE();
+    m_KmdMode = FALSE;
     if (m_SdmaReady) SdmaHalt();
+    if (m_CpReady)
+    {
+        Rmw(BC250_CP_INT_CNTL_RING0, BC250_CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK, 0);
+        Rmw(BC250_CP_ME_CNTL, 0, BC250_CP_ME_CNTL__ME_HALT_MASK | BC250_CP_ME_CNTL__PFP_HALT_MASK | BC250_CP_ME_CNTL__CE_HALT_MASK);
+    }
 }
 
 NTSTATUS BC250_GPU::KmdRestart()
 {
     PAGED_CODE();
-    return SdmaStart();   // reloads microcode (still in memory) and resets the ring
+    NTSTATUS status = SdmaStart();
+    if (NT_SUCCESS(status) && m_CpReady)
+    {
+        status = CpStart();
+        if (NT_SUCCESS(status))
+            Rmw(BC250_CP_INT_CNTL_RING0, 0, BC250_CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK);
+    }
+    if (NT_SUCCESS(status))
+    {
+#ifdef BC250_KMD
+        RtlZeroMemory(Fences, sizeof(Fences));
+#endif
+        m_KmdMode = TRUE;
+    }
+    return status;
 }
 
 BOOLEAN BC250_GPU::KmdWaitIdle(ULONG TimeoutUs)

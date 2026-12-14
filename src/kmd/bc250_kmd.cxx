@@ -8,7 +8,8 @@
 //   * paging (transfer/fill) built as SDMA packets, aperture map/unmap through the GART
 //   * DMA buffers submitted to SDMA0 or the optional graphics ring, completion via IH
 //   * Present blt/color-fill built as SDMA COPY/FILL; blts to the primary go to the scanout buffer
-//   * TDR: halt and restart SDMA
+//   * frame pacing for the fixed GOP display and DMA-boundary preemption
+//   * TDR: halt and restart both active rings
 // Shaders are not available. See docs/ROADMAP.md.
 //
 // Built from the same sources as BC250Display.sys with BC250_KMD defined; installed with a
@@ -147,6 +148,7 @@ static NTSTATUS KmdQueryAdapterInfoImpl(_In_ CONST HANDLE hAdapter, _In_ CONST D
         c->PresentationCaps.SupportKernelModeCommandBuffer = FALSE;
         // Without this flag dxgkrnl passes a device in place of our KMD_CONTEXT.
         c->SchedulingCaps.MultiEngineAware = 1;
+        c->SchedulingCaps.VSyncPowerSaveAware = 1;
         c->MemoryManagementCaps.PagingNode = 0;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = Gpu->KmdCpReady() ? 2 : 1;   // 0 = SDMA, 1 = CP graphics
         // WIN8 callback table for POST ownership, legacy render caps. A full
@@ -524,6 +526,7 @@ NTSTATUS APIENTRY KmdSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
     BC250_GPU* Gpu = Adapter(hAdapter)->Gpu();
     const auto* context = static_cast<const KMD_CONTEXT*>(p->hContext);
     const UINT node = context ? context->NodeOrdinal : p->NodeOrdinal;
+    if (node >= ARRAYSIZE(Gpu->Fences)) return STATUS_INVALID_PARAMETER;
     const UINT start = p->DmaBufferSubmissionStartOffset, end = p->DmaBufferSubmissionEndOffset;
     const ULONGLONG Ib = (ULONGLONG)p->DmaBufferPhysicalAddress.QuadPart + start;
     ULONG Dwords = 0;
@@ -533,16 +536,72 @@ NTSTATUS APIENTRY KmdSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
         (p->DmaBufferSegmentId == BC250_KMD_SEGMENT_APERTURE || p->DmaBufferSegmentId == BC250_KMD_SEGMENT_VRAM) &&
         start < end && end <= p->DmaBufferSize && !((end - start) & 3) && !(Ib & (node ? 3u : 31u)))
         Dwords = (end - start) / 4;
+    InterlockedExchange(&Gpu->Fences[node].Submitted, (LONG)p->SubmissionFenceId);
     if (node == 1) Gpu->KmdSubmitCp(Ib, Dwords, p->SubmissionFenceId);
     else Gpu->KmdSubmit(Ib, Dwords, p->SubmissionFenceId);
     return STATUS_SUCCESS;
 }
 
+// The GPU finishes queued IBs in order. Notify at the last DMA boundary rather
+// than acknowledging preemption while the hardware can still access allocations.
+VOID BC250_GPU::KmdComplete(UINT node, UINT fence)
+{
+    auto& state = Fences[node];
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA data = {};
+    if (state.PreemptPending && fence == (UINT)state.Submitted)
+    {
+        state.PreemptPending = FALSE;
+        data.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
+        data.DmaPreempted.NodeOrdinal = node;
+        data.DmaPreempted.PreemptionFenceId = state.PreemptId;
+        data.DmaPreempted.LastCompletedFenceId = fence;
+    }
+    else
+    {
+        if (fence == state.Completed) return; // coalesced traps can carry the same fence
+        data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        data.DmaCompleted.NodeOrdinal = node;
+        data.DmaCompleted.SubmissionFenceId = fence;
+    }
+    state.Completed = fence;
+    m_Dxgk.DxgkCbNotifyInterrupt(m_Dxgk.DeviceHandle, &data);
+}
+
+struct PreemptRequest
+{
+    BC250_GPU* Gpu;
+    UINT Node;
+    UINT Id;
+};
+
+BOOLEAN BC250_GPU::RequestPreemption(PVOID context)
+{
+    const auto& request = *static_cast<PreemptRequest*>(context);
+    auto& state = request.Gpu->Fences[request.Node];
+    state.PreemptId = request.Id;
+    state.PreemptPending = TRUE;
+    if (state.Completed == (UINT)state.Submitted)
+    {
+        // Idle engine: no further hardware trap will arrive.
+        request.Gpu->KmdComplete(request.Node, state.Completed);
+        const auto& dxgk = request.Gpu->m_Dxgk;
+        dxgk.DxgkCbQueueDpc(dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+VOID BC250_GPU::KmdPreempt(const DXGKARG_PREEMPTCOMMAND* request)
+{
+    if (request->NodeOrdinal >= ARRAYSIZE(Fences)) return;
+    PreemptRequest sync = { this, request->NodeOrdinal, request->PreemptionFenceId };
+    BOOLEAN result;
+    m_Dxgk.DxgkCbSynchronizeExecution(m_Dxgk.DeviceHandle, RequestPreemption, &sync, 0, &result);
+}
+
 NTSTATUS APIENTRY KmdPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPTCOMMAND* p)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(p);
-    return STATUS_SUCCESS;   // DMA-buffer-boundary preemption: work completes, no mid-buffer preemption
+    Adapter(hAdapter)->Gpu()->KmdPreempt(p);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY KmdQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCURRENTFENCE* p)
@@ -554,26 +613,81 @@ NTSTATUS APIENTRY KmdQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKA
 
 NTSTATUS APIENTRY KmdSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS* p)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(p);
-    // Scanout stays on the GOP surface (DCN is not programmed yet); presents to the primary are
-    // redirected to it in KmdPresent, so there is nothing to flip.
+    if (p->VidPnSourceId != 0) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+    // Track the logical primary for VidSch. KmdPresent mirrors it to the fixed GOP surface.
+    InterlockedExchange64(&Adapter(hAdapter)->Gpu()->PrimaryAddress, p->PrimaryAddress.QuadPart);
     return STATUS_SUCCESS;
+}
+
+// GOP exposes no DCN vblank interrupt. Pace this single virtual target at the
+// same nominal 60 Hz as PostSignal. This does not change the monitor timing.
+static constexpr LONGLONG FramePeriod = (10000000ll + 30) / 60; // 100 ns units
+
+BOOLEAN BC250_GPU::NotifyFrame(PVOID context)
+{
+    auto* gpu = static_cast<BC250_GPU*>(context);
+    if (!gpu->m_KmdMode) return FALSE;
+    const auto& dxgk = gpu->m_Dxgk;
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA data = {};
+    data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+    data.CrtcVsync.VidPnTargetId = 0;
+    data.CrtcVsync.PhysicalAddress.QuadPart = gpu->PrimaryAddress;
+    dxgk.DxgkCbNotifyInterrupt(dxgk.DeviceHandle, &data);
+    dxgk.DxgkCbQueueDpc(dxgk.DeviceHandle);
+    return TRUE;
+}
+
+VOID BC250_GPU::FrameTick(PEX_TIMER, PVOID context)
+{
+    auto* gpu = static_cast<BC250_GPU*>(context);
+    const auto& dxgk = gpu->m_Dxgk;
+    BOOLEAN result;
+    dxgk.DxgkCbSynchronizeExecution(dxgk.DeviceHandle, NotifyFrame, gpu, 0, &result);
+}
+
+NTSTATUS BC250_GPU::KmdControlVsync(BOOLEAN enable)
+{
+    PAGED_CODE();
+    // ControlInterrupt and StopDevice run at PASSIVE_LEVEL. Deleting with
+    // Wait=TRUE drains any in-flight callback before the adapter is released.
+    if (enable && !m_FrameTimer)
+    {
+        if (!m_KmdMode) return STATUS_DEVICE_NOT_READY;
+        m_FrameTimer = ExAllocateTimer(FrameTick, this, EX_TIMER_HIGH_RESOLUTION);
+        if (!m_FrameTimer) return STATUS_INSUFFICIENT_RESOURCES;
+        ULONG64 qpc;
+        m_FrameOrigin = KeQueryInterruptTimePrecise(&qpc);
+        ExSetTimer(m_FrameTimer, -FramePeriod, FramePeriod, NULL);
+    }
+    else if (!enable && m_FrameTimer)
+    {
+        ExDeleteTimer(m_FrameTimer, TRUE, TRUE, NULL);
+        m_FrameTimer = NULL;
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID BC250_GPU::KmdScanLine(DXGKARG_GETSCANLINE* line) const
+{
+    ULONG64 qpc;
+    const ULONG64 elapsed = KeQueryInterruptTimePrecise(&qpc) - m_FrameOrigin;
+    const ULONG64 phase = elapsed % FramePeriod;
+    // The first 1/24 of a virtual frame is the blanking interval.
+    const ULONG64 blank = FramePeriod / 24;
+    line->InVerticalBlank = phase < blank;
+    line->ScanLine = line->InVerticalBlank ? 0 : (UINT)((phase - blank) * m_FbHeight / (FramePeriod - blank));
 }
 
 NTSTATUS APIENTRY KmdControlInterrupt(_In_ CONST HANDLE hAdapter, _In_ CONST DXGK_INTERRUPT_TYPE Type, _In_ BOOLEAN Enable)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(Type);
-    UNREFERENCED_PARAMETER(Enable);
-    return STATUS_NOT_IMPLEMENTED;   // no vsync interrupt without DCN
+    if (Type != DXGK_INTERRUPT_CRTC_VSYNC) return STATUS_NOT_IMPLEMENTED;
+    return Adapter(hAdapter)->Gpu()->KmdControlVsync(Enable);
 }
 
 NTSTATUS APIENTRY KmdGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GETSCANLINE* p)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    p->InVerticalBlank = FALSE;
-    p->ScanLine = 0;
+    if (p->VidPnTargetId != 0) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    Adapter(hAdapter)->Gpu()->KmdScanLine(p);
     return STATUS_SUCCESS;
 }
 

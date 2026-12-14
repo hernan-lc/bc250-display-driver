@@ -100,6 +100,29 @@ public:
     BOOLEAN   KmdWaitIdle(ULONG TimeoutUs);      // PASSIVE
     ULONG     KmdLastStep() const { return m_KmdStep; }
 
+#ifdef BC250_KMD
+    // The ISR and synchronized scheduler callbacks share a single MSI vector.
+    struct NodeFences
+    {
+        volatile LONG Submitted;
+        UINT Completed;
+        UINT PreemptId;
+        BOOLEAN PreemptPending;
+    } Fences[2];
+    VOID KmdComplete(UINT node, UINT fence);
+    VOID KmdPreempt(const DXGKARG_PREEMPTCOMMAND* request);
+    NTSTATUS KmdControlVsync(BOOLEAN enable);
+    VOID KmdScanLine(DXGKARG_GETSCANLINE* line) const;
+    volatile LONG64 PrimaryAddress;
+
+private:
+    PEX_TIMER m_FrameTimer;
+    volatile LONG64 m_FrameOrigin;
+    static VOID FrameTick(PEX_TIMER timer, PVOID context);
+    static BOOLEAN NotifyFrame(PVOID context);
+    static BOOLEAN RequestPreemption(PVOID context);
+#endif
+
 private:
     // --- M1 ---
     ULONG    Rreg(ULONG Dw) const;
@@ -191,9 +214,9 @@ private:
     volatile LONG64    m_IntCount, m_IhEntries, m_SdmaTraps;
     volatile LONG      m_LastClient, m_LastSrc, m_LastSrcData, m_IhOverflow;
 
-    BOOLEAN   m_KmdMode;
+    volatile BOOLEAN m_KmdMode;         // notify VidSch only while the engines are live
     ULONG     m_KmdStep;                // last KmdBringUp step reached (diagnostics)
-    BOOLEAN   m_Msi;                    // interrupt resource is message-signaled                // full WDDM driver: notify dxgkrnl from the ISR
+    BOOLEAN   m_Msi;                    // interrupt resource is message-signaled
     NTSTATUS  LoadFirmwareFile(_In_ PCWSTR Name, ULONG Engine);   // file name under BC250_FW_DIR
 
     // SDMA
